@@ -19,7 +19,7 @@ from kernels import (
 import subprocess
 import neuronxcc.nki as nki
 
-def benchmark_kernel(kernel, *args, profile_name=None):
+def benchmark_kernel(kernel, *args, profile_name=None, simulate=False):
     """
     Benchmark a vector addition kernel function and verify its correctness.
 
@@ -48,7 +48,12 @@ def benchmark_kernel(kernel, *args, profile_name=None):
         If the kernel output does not match the expected NumPy result.
     """
     # run without benchmarking to verify correctness
-    out = nki.baremetal(kernel)(*args)
+    # --simulate runs the kernel on the CPU with NKI's functional simulator,
+    # which works on machines without a Trainium device (local / legion).
+    if simulate:
+        out = nki.simulate_kernel(kernel, *args)
+    else:
+        out = nki.baremetal(kernel)(*args)
     # expected result by numpy
     if kernel == matrix_transpose:
         out_np = args[0].T
@@ -56,6 +61,11 @@ def benchmark_kernel(kernel, *args, profile_name=None):
         out_np = args[0] + args[1]
     print(f"\nCorrectness passed? {np.allclose(out, out_np)}")
     assert np.allclose(out, out_np)
+
+    if simulate:
+        print("\n[simulate] Skipping performance benchmark and profiling: "
+              "nki.benchmark() needs a Trainium device.")
+        return
 
     print("\nBenchmarking performance.........")
     if profile_name:
@@ -84,6 +94,8 @@ def main():
     parser.add_argument("-n", type=int, required=True, help="Width of vector/matrix.")
     parser.add_argument("-m", type=int, help="Height of matrix. If not specified, defaults to n.")
     parser.add_argument("--profile_name", type=str, help="Name used to save .NEFF and .NTFF files for profiling.")
+    parser.add_argument("--simulate", action="store_true",
+                        help="Run the kernel with nki.simulate_kernel on CPU (no Trainium needed; correctness only, no timing).")
     args = parser.parse_args()
 
     # Generate random input arrays
@@ -99,7 +111,7 @@ def main():
         print(f"\nRunning {kernel.__name__} with shape {a.shape}")
     
     # Run the specified kernel
-    benchmark_kernel(kernel, *kernel_args, profile_name=args.profile_name)
+    benchmark_kernel(kernel, *kernel_args, profile_name=args.profile_name, simulate=args.simulate)
     
 
 if __name__ == "__main__":

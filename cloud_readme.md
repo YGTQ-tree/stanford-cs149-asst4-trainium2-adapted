@@ -1,3 +1,5 @@
+> **说明（本地 / legion 适配版）**：本文件是原课程面向 AWS Trainium2 云主机的说明，作为存档保留。本机和 `ssh legion` 都没有 Trainium 硬件，只能使用 NKI 的 CPU 功能模拟器（`--simulate`）验证正确性；如果你以后拿到 AWS Trainium2 实例，可以按本文件的步骤配置环境。日常使用请看 [README.md](README.md)。
+
 # AWS Setup Instructions #
 
 You will need to run this assignment on a VM instance on Amazon Web Services (AWS). We'll be providing (or have already sent) you student coupons that you can use for billing purposes. Here are the steps for how to get setup for running on AWS.

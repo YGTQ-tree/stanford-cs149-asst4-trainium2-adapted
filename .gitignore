@@ -1,0 +1,15 @@
+# Python / build products
+__pycache__/
+*.pyc
+*.so
+build/
+
+# Neuron compiler / profiler outputs
+*.neff
+*.ntff
+*.log
+*~
+
+# submission archive
+asst4.tar.gz
+*.tar.gz

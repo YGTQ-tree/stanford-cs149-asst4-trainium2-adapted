@@ -1,693 +1,374 @@
-# Assignment 4: Programming a Machine Learning Accelerator #
+# Assignment 4: Trainium2 / NKI 编程（本地 / legion 模拟器适配版）
 
-**Due Thursday Nov 13, 11:59pm**
+本作业改编自 Stanford CS149 的 [asst4-trainium2](https://github.com/stanford-cs149/asst4-trainium2)（原英文讲义保留在 [README.en.md](README.en.md)）。原作业要求在 AWS 的 Trainium2 实例上用 **NKI（Neuron Kernel Interface）** 为 AWS 自研的机器学习加速器写 kernel，并用 `neuron-profile` 做性能分析。
 
-**100 points total**
+> **先读这一段：本地和 `ssh legion` 都没有 Trainium 硬件。**
+> 本机（Intel i5-11300H）和 `ssh legion`（Core Ultra 9 275HX，24 逻辑核，WSL2）都没有 NeuronCore；legion 的 RTX 5060 是 NVIDIA GPU，与 Trainium 无关，不能跑 NKI。因此本改编版用 **NKI 的 CPU 功能模拟器** `nki.simulate_kernel()` 来验证 kernel 的**数值正确性**：可以完整地写代码、调正确性、理解 Trainium 编程模型；但 **kernel 的实际耗时（μs）、吞吐、`neuron-profile` 剖析、MFU 等性能数据必须要有 Trainium2 硬件**（AWS 的 `trn2.3xlarge` 实例），本机/legion 上无法测量。本改编版在 `part1/run_benchmark.py` 和 `part2/test_harness.py` 中加入了 `--simulate`（以及 `--quick`）选项；原版面向 AWS 的 `cloud_readme.md`、`capacity-block.md`、`install.sh`、`reset_influx.sh` 都保留在仓库里，作为将来上云的参考。
 
-## Overview ##
+| 原作业内容 | 本机 / legion 上能否完成 |
+|---|---|
+| 阅读 Part 0 架构说明；Part 1 Step 1、Step 2a、Step 3 的代码（`kernels.py`） | ✅ 可以（用 `--simulate` 验证正确性） |
+| Part 2 融合 Conv2D + MaxPool kernel（`conv2d.py`） | ✅ 代码与正确性可以（`test_harness.py --simulate --quick`；完整 `--simulate` 很慢但可行） |
+| 需要实测耗时的题目（Step 1/2a 的 μs、速度比，Step 3 的 1024×1024 耗时，Part 2 性能阈值） | ❌ 需要 Trainium2 硬件 |
+| Step 2b `neuron-profile` 剖析、Part 2 MFU / profiling、性能分数与加分 | ❌ 需要 Trainium2 硬件 + `neuron-profile` |
+| 代码正确性分数与写报告（概念题） | ✅ 可以（报告里注明哪些数字来自硬件、哪些是分析） |
 
-In this assignment, you will learn how to implement and optimize kernels for the [AWS Trainium2](https://aws.amazon.com/ai/machine-learning/trainium/) architecture, which features multiple tensor-oriented accelerated processing engines as well as software-managed on-chip storage that provides these engines high-bandwidth access to data. 
+**换句话说**：把本仓库当成“能在两台 Linux 机器上离线编写、用 CPU 模拟器调试 NKI kernel”的版本；拿到 Trainium2 实例后，去掉 `--simulate`、按原版 `cloud_readme.md` 配置 AWS 实例就能测性能和剖面。
 
-The assignment is organized into two parts.  In part 1 you'll familiarize yourself with the Trainium architecture and data movement patterns by studying some simple kernels for vector addition and writing your own matrix transpose kernel. In part 2 you will implement a fused convolution+maxpool layer on Trainium2.
+| 阶段 | 原版分值 | 内容 | 入口 |
+|---|---|---|---|
+| Part 0 | 阅读 | Trainium2 / NeuronCore 架构、内存层次、NKI 编程模型 | 本 README 的“Part 0”节 + `handout/*.png` |
+| Part 1 Step 1 | 6 | 修改 `vector_add_tiled` 的 `ROW_CHUNK` | `part1/kernels.py` |
+| Part 1 Step 2a | 4 | 修改 `vector_add_stream` 的 `FREE_DIM` | `part1/kernels.py` |
+| Part 1 Step 2b | 5 | 学习 `neuron-profile`（需要硬件） | `part1/run_benchmark.py --profile_name ...` |
+| Part 1 Step 3 | 15（10 代码 + 5 写报告，另有 1 分加分） | 实现 `matrix_transpose` | `part1/kernels.py`，`run_benchmark.py --kernel transpose -n ...` |
+| Part 2 代码 | 10 正确性 + 50 性能（性能需要硬件） | 实现 `fused_conv2d_maxpool` | `part2/conv2d.py`，`part2/test_harness.py` |
+| 报告与加分 | 30 + 最多 6 | Part 1 问题 20 分、Part 2 问题 10 分；transpose 性能 1 分、Part 2 小图 5 分 | `writeup.pdf` |
 
-Overall, this assignment will:
+## 支持的机器
 
-1) Give you experience with the low-level details of tensor processing and managing on-chip SRAM on the accelerator.
+| | 本机（`ygtqtree-Yoga`） | `ssh legion` 远端 |
+|---|---|---|
+| CPU | i5-11300H，4 核 / 8 线程（`T=8`） | Core Ultra 9 275HX，24 逻辑核（WSL2 下 `T=24`） |
+| 内存 | 约 16 GB | 约 21 GB |
+| Trainium2 / NeuronCore | **无**（只有 MX450 NVIDIA GPU，不能跑 NKI） | **无**（只有 RTX 5060 NVIDIA GPU，不能跑 NKI） |
+| Python 环境 | mamba `trainium`：Python 3.11 + `neuronx-cc==2.21.33363.0` + `numpy<2` + `torch==2.0.1+cpu` | 同左（配方相同） |
+| 能做什么 | NKI CPU 模拟（`--simulate`），编写/调试全部代码 | 同左，且核多、CPU 模拟更快（推荐在 legion 上跑 `--simulate` 全量正确性测试） |
 
-2) Show the value of key locality-preserving optimizations like loop blocking and loop fusion.
+- **为什么固定 `neuronx-cc==2.21.33363.0` 和 Python 3.11？**
+  - 本作业的代码用的是 `import neuronxcc.nki as nki`，并调用 `nki.jit`、`nki.baremetal`、`nki.benchmark`、`nki.simulate_kernel`、`nki.compiler.skip_middle_end_transformations`。这些 API 在 **neuronx-cc 2.21**（该版本自带 `neuronxcc.nki`）里都有。
+  - 较新的 `neuronx-cc`（2.22 之后，例如 2.29）把 NKI 拆成了独立的 `nki` 包，API 也变了：没有 `neuronxcc.nki`，也没有 `nki.simulate_kernel`/`nki.baremetal`/`nki.benchmark`，直接跑起始代码会报 `ModuleNotFoundError: No module named 'neuronxcc.nki'` 或 `AttributeError`。所以**不要**装最新版，脚本已经固定为 2.21.33363.0。
+  - 2.21 只提供 cp310/cp311 的 wheel，本作业用 **Python 3.11**。
+  - `torch==2.0.1+cpu` 只用于 `part2/conv2d_numpy.py` 的参考实现（`test_harness.py` 会 `import torch`），和作业本体的 NKI 无关；必须 `numpy<2` 才能和这个 torch 搭配。
+- 安装包比较大：`neuronx-cc==2.21.33363.0` 的 wheel 约 **686 MB**，首次下载需要一点时间（本机走代理更快，见下）。装好之后可离线使用。
+- 模拟器只做**功能模拟**（按 NKI 语义在 CPU 上用 NumPy 执行 kernel），不模拟硬件时序、DMA 引擎并行和流水线，所以 `--simulate` 模式只检查正确性、不打印耗时。
 
-## Environment Setup ##
+## 环境搭建（mamba 管理 Python）
 
-You will be programming and testing your code on an AWS VM featuring Trainium accelerators. Please follow the instructions in [cloud_readme.md](cloud_readme.md) for setting up a machine to run the assignment.
+所有命令都在 `asst4-trainium2/` 仓库根目录（本机）或远端快照目录中运行。
 
-Once you have logged in to your AWS machine, you should download the assignment starter code from the course Github using:
-
-`git clone https://github.com/stanford-cs149/asst4-trainium2`
-
-After downloading the Assignment 4 repository, move to the `asst4-trainium2` directory and **run the install script we have provided**:
-```
-cd asst4-trainium2
-source install.sh
-```
-The install script will activate a Python [virtual environment](https://builtin.com/data-science/python-virtual-environment) with all the needed assignment dependencies. It will also modify your `~/.bashrc` file so the virtual environment is activated upon future logins to your machine. Finally, the script sets up your InfluxDB credentials so that you may use `neuron-profile`.
-
-## Part 0: Getting familiar with Trainium and Neuron Core Architecture
-
-### Trainium Architecture Overview
-
-First, let's get you acquainted with Trainium.
-
-The `Trn2.3xlarge` instance used in this assignment features a single Trainium device, which comprises eight NeuronCores. Each core is equipped with its own dedicated HBM (high-bandwidth memory), as seen in the images below. Each NeuronCore can be considered a standalone processing unit, which contains its own on-chip storage as well as a collection of specialized compute engines for performing 128x128 matrix operations (Tensor Engine), 128-wide vector operations (Vector Engine), etc. While each Trainium device has eight NeuronCores, in this assignment we will be writing kernels that execute on a single NeuronCore.
-
-<p align="center">
-  <img src="handout/trainium_chip.png" width=45% height=45%>
-  <img src="handout/neuroncore_v3.png" width=30% height=30%>
-</p>
-
-More details on the four distinct compute engines that exist in a NeuronCore can be found [here](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/about-neuron/arch/neuron-hardware/neuron-core-v3.html).
-
-### Trainium Memory Hierarchy
-
-In Assignment 3, one of the key concepts was learning about the GPU memory hierarchy presented by CUDA, where there was main host memory, GPU device global memory, per-thread block shared memory, and private per-CUDA-thread memory.  On Trainium, the memory hierarchy consists of four levels: **host memory (DRAM)**, **device memory (HBM)**, and two fast on-chip memory types, **SBUF (State Buffer)** and **PSUM (Partial Sum Buffer)**. In this assignment, we'll be writing kernels that only target device/on-chip memory, so we can ignore DRAM (which is external to the Trainium device) and focus on HBM, SBUF, and PSUM.
-
-<p align="center">
-  <img src="/handout/memory_hierarchy.png" width=80% height=80%>
-</p>
-
-* __HBM__ is high-bandwidth memory located on the Trainium device. HBM serves as the device's primary memory, offering large storage (96 GiB). Most data types created outside kernels (e.g. NumPy arrays) are allocated in HBM by default.
-* __SBUF__ is on-chip storage on the NeuronCore. In comparison, SBUF is significantly smaller than HBM (28 MiB) but offers much higher bandwidth (~20x than HBM). The programmer must explicitly move data to and from SBUF in order to perform computations using the NeuronCore.
-* __PSUM__ is a small, specialized memory bank (2 MiB) dedicated to holding matrix multiplication results produced by the tensor engine.
-
-<p align="center">
-  <img src="/handout/neuron_core.png" width=40% height=40%>
-</p>
-
-Recall that in a system that features a traditional data cache, decisions about what data from off-chip memories is replicated and stored in on-chip storage are made by the cache (based on cache organization and eviction policies). Software loads data at a given memory address, and the hardware is responsible for fetching that data from memory and managing what data is stored in the cache for efficient future access. In other words, from the perspective of software correctness, the cache does not exist--it is a hardware implementation detail. 
-
-In contrast, the memories available to a NeuronCore are *software managed*. This means that a software must explicitly move data to and from these memories using data movement commands. Either the programmer must explicitly describe data movement in their program, or the NKI compiler must analyze the application and generate the appropriate data movement operations.  Some of the biggest challenges of efficiently using the NeuronCore architecture involve efficiently orchestrating the movement of data through the machine.
-
-## Part 1: Learning the Neuron Kernel Interface with Vector Add and Matrix Transpose (30 points)
-
-In this section, we introduce the basics of the Trainium programming model by providing several different implementations of an application that adds the elements of two vectors. We'll then write a simple kernel to transpose a 2D matrix.
-
-The corresponding code is organized within the `/part1` directory. Specifically, the vector addition kernels discussed here can be found in `kernels.py`. Additionally, we provide a script, `run_benchmark.py`, which offers a convenient command-line interface for executing these kernels with different vector sizes. The script also includes an optional flag for collecting profiling metrics.
-
-```
-usage: run_benchmark.py [-h] --kernel {naive,tiled,stream,transpose} -n N [-m M] [--profile_name PROFILE_NAME]
-
-options:
-  -h, --help            show this help message and exit
-  --kernel {naive,tiled,stream,transpose}
-  -n N
-  -m M
-  --profile_name PROFILE_NAME
-                        Name used to save .NEFF and .NTFF files
+```bash
+./scripts/install_env.sh       # 用 mamba 创建名为 trainium 的环境（Python 3.11），装 neuronx-cc==2.21.33363.0、numpy<2、torch==2.0.1+cpu
+source ./scripts/env.sh        # 把 trainium 环境的 python 放到当前 shell 的 PATH
+./scripts/machine_info.sh      # 打印 CPU/内存/Python/neuronx-cc/numpy/torch/是否有 Trainium 设备
 ```
 
-### NKI Programming Model:
+- 本机下载 686 MB 的 wheel 建议走本地代理：
 
-The Neuron Kernel Interface (NKI) is a language and compiler for developing kernels that run on Trainium devices. NKI kernels are written in Python, and make use of three types of NKI operations:
-1. **Loading data** from HBM to the on-chip SBUF.
-2. **Computation** executed on the NeuronCore compute engines.
-3. **Storing outputs** from SBUF back to HBM.
+  ```bash
+  export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897
+  ./scripts/install_env.sh
+  ```
 
-As an example, the following kernel defines how to perform vector addition using NKI. Note that the `@nki.jit` is a Python decorator that indicates that a function should be compiled to run on NeuronDevices, much like how the `__global__` function decorator in CUDA C++ designates that a function is to be compiled as a device-side function and run on the GPU.
+  legion 可直连（速度较慢）。若在两台机器间切换，也可以把一台机器上缓存好的 wheel 拷到另一台再安装；脚本在环境已可用时会直接跳过。
+- 脚本用 `--extra-index-url https://pypi.org/simple` 解决依赖（`networkx`、`scipy` 等在 PyPI 上；只用 Neuron 的 index 会报 `ResolutionImpossible ... networkx`）。
+- 不用每次都 `mamba activate`：`source ./scripts/env.sh` 会找到 `~/miniforge3/envs/trainium` 并把 `bin/` 加进 `PATH`。**每个新开的 shell（包括 `ssh legion` 之后）都要重新 source 一次。**
+- 脚本可以用环境变量改名字/版本：`ASST4_ENV=... NEURONXCC_VERSION=... PYTHON_VERSION=... ./scripts/install_env.sh`（一般不需要改）。
+- 可选自检：
 
-Similar to how arguments to CUDA kernels are arrays in CUDA device global memory, the arguments to Python functions decorated with `@nki.jit` are tensors that reside in HBM accessible to the NeuronCore. The `@nki.compiler.skip_middle_end_transformations` decorator disables some compiler optimizations that can transform kernels in unexpected ways, which will make debugging easier.
+  ```bash
+  source ./scripts/env.sh
+  python3 -c "import neuronxcc.nki as nki; print(nki.simulate_kernel)"
+  ```
 
-In the following code, `a_vec` and `b_vec` are assumed to be length 128 vectors in HBM. (The code will not work for vectors that are larger than 128. We'll explain why shortly.)
-```
-@nki.compiler.skip_middle_end_transformations
-@nki.jit
-def vector_add_naive(a_vec, b_vec):
-    
-    # Allocate space for the output vector in HBM
-    out = nl.ndarray(shape=a_vec.shape, dtype=a_vec.dtype, buffer=nl.hbm)
+## 从这里开始（5 分钟冒烟测试）
 
-    # Allocate space for the input vectors in SBUF and copy them from HBM
-    a_sbuf = nl.ndarray(shape=(a_vec.shape[0], 1), dtype=a_vec.dtype, buffer=nl.sbuf)
-    b_sbuf = nl.ndarray(shape=(b_vec.shape[0], 1), dtype=b_vec.dtype, buffer=nl.sbuf)
-    
-    nisa.dma_copy(src=a_vec, dst=a_sbuf)
-    nisa.dma_copy(src=b_vec, dst=b_sbuf)
+先确认起始代码能在 CPU 模拟器里跑通（**起始代码的 `matrix_transpose` 没有给输出写任何值（模拟器会报 `has no store def`）、`fused_conv2d_maxpool` 会主动抛 `RuntimeError`，所以后面两个失败是预期的**）：
 
-    # Add the input vectors
-    res = nisa.tensor_scalar(a_sbuf, nl.add, b_sbuf)
+```bash
+source ./scripts/env.sh
+cd part1
 
-    # Store the result into HBM
-    nisa.dma_copy(src=res, dst=out)
+python3 run_benchmark.py --kernel naive -n 128 --simulate
+# 应看到 Correctness passed? True，然后 [simulate] Skipping performance benchmark ...
 
-    return out
-```
+python3 run_benchmark.py --kernel tiled -n 1024 --simulate
+python3 run_benchmark.py --kernel stream -n 1024 --simulate
 
-In the code above...
+python3 run_benchmark.py --kernel transpose -n 128 --simulate
+# 起始代码没有写 out，应报 AssertionError: ... has no store def（预期！实现 matrix_transpose 后通过）
 
-- `a_vec` and `b_vec` are NumPy arrays created outside the kernel residing in HBM.
-- `a_sbuf` and `b_sbuf` are arrays explicitly allocated in SBUF with the same shape and dtype as `a_vec` and `b_vec`.
-- `nisa.tensor_scalar(..., nl.add, ...)` performs vector addition using the vector engine. The signature `tensor_scalar` means that the second operand is expected to be a vector, i.e. of shape (N, 1), or a constant scalar, which makes it a bit faster than a general `tensor_tensor` operation.
-- `nisa.dma_copy` moves the relevant data between HBM and SBUF (conceptually similar to `cudaMemcpyAsync` on NVIDIA GPUs).
-
-<p align="center">
-  <img src="/handout/sbuf_layout.png" width=60% height=60%>
-</p>
-
-**When looking at the code above, notice that NKI operations operate on tensors, not scalar values.** Specifically, the on-chip memories, SBUF and PSUM, store data that is arranged as 2D memory arrays. The first dimension of the 2D array is called the "partition dimension" `P`. The second dimension is referred to as the "free dimension" `F`.  NeuronCores are able to load and process data along the partition dimension in parallel, *but the architecture also places a restriction that the size of the partition dimension is 128 or smaller.* 
-In other words, when loading a tensor from HBM to SBUF, the partition dimension of the tensor can be at most 128.  We will talk about the restrictions of the free dimension later.
-
-As a result, in the code above, since `a_vec` and `b_vec` are 1D vectors, their only dimension is the partition dimension, and thus their size is limited to 128 elements.  In other words the code only works for vector sizes 128 or less.
-
-### Step 1: Chunking Vectors to Parallelize Across 128 Compute Lanes (6 points)
-
-To fix the code to work for vectors with a size greater than 128, we need to load the vectors in chunks (subsets of the original tensor). 
-
-```
-@nki.compiler.skip_middle_end_transformations
-@nki.jit
-def vector_add_tiled(a_vec, b_vec):
-    
-    # Allocate space for the output vector in HBM
-    out = nl.ndarray(shape=a_vec.shape, dtype=a_vec.dtype, buffer=nl.hbm)
-
-    # Get the total number of vector rows
-    M = a_vec.shape[0]
-    
-    # TODO: You should modify this variable for Step 1
-    ROW_CHUNK = 1
-
-    # Loop over the total number of chunks, we can use affine_range
-    # because there are no loop-carried dependencies
-    for m in nl.affine_range(M // ROW_CHUNK):
-
-        # Allocate row-chunk sized tiles for the input vectors
-        a_tile = nl.ndarray((ROW_CHUNK, 1), dtype=a_vec.dtype, buffer=nl.sbuf)
-        b_tile = nl.ndarray((ROW_CHUNK, 1), dtype=b_vec.dtype, buffer=nl.sbuf)
-        
-        # Load a chunk of rows
-        nisa.dma_copy(src=a_vec[m * ROW_CHUNK : (m + 1) * ROW_CHUNK], dst=a_tile)
-        nisa.dma_copy(src=b_vec[m * ROW_CHUNK : (m + 1) * ROW_CHUNK], dst=b_tile)
-
-        # Add the row chunks together
-        res = nisa.tensor_scalar(a_tile, nl.add, b_tile)
-
-        # Store the result chunk into HBM
-        nisa.dma_copy(src=res, dst=out[m * ROW_CHUNK : (m + 1) * ROW_CHUNK])
-    
-    return out
+cd ../part2
+python3 test_harness.py --simulate --quick
+# 起始代码会抛 RuntimeError: Please fill your implementation ...（预期！）
 ```
 
-The above example breaks the vector rows into single-element chunks (the chunk size is 1 element of the vector---yes, this is inefficient, we'll come back to this in a second). This is achieved by indexing the vector using the standard Python slicing syntax `Tensor[Index:Index:...]`. More details regarding Tensor indexing in NKI can be found [here](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/programming_model.html#nki-tensor-indexing). 
+看到 `UserWarning: Unable to read MLA target. Assuming cross compile to trn1.` 是正常的：没有硬件时 NKI 编译器会假设交叉编译到 trn1 目标来做模拟，不影响功能结果。
 
-In the code above [affine_range](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/api/generated/nki.language.affine_range.html) used here generates a sequence of numbers for loop iterators, similar to Python’s `range` function, but it requires that there are no loop-carried dependencies across iterations. For cases where there are loop-carried dependencies, NKI also provides [sequential_range](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/api/generated/nki.language.sequential_range.html).
+**关于 `--simulate`**（本改编版新增/调整）：
 
-Normally, `affine_range` lets the NKI compiler more aggressively optimize loop iterations to allow for increased pipelining across compute engines. Since we're disabling compiler optimizations for transparency/reproducibility, however, both of these constructs are effectively the same.
+- `part1/run_benchmark.py --simulate`：不用 `nki.baremetal(kernel)`，改用 `nki.simulate_kernel(kernel, *args)` 在 CPU 上执行 kernel 并与 NumPy 结果比对；随后跳过 `nki.benchmark`（它需要真实 Trainium），并打印说明。
+- `part2/test_harness.py --simulate`：这个选项原版就有（把学生 kernel 包成 `nki.simulate_kernel` 调用）。本改编版在正确性测试全部通过后**跳过性能与加分测试**（它们调用 `nki.benchmark`，没有硬件会失败），并打印说明。
+- `part2/test_harness.py --quick`（本改编版新增）：只跑一个最小的正确性配置（32×16 图像、batch=1、128→128 通道、3×3 卷积，`--test_maxpool` 时再加一个小的 maxpool 用例），方便在 CPU 模拟器上快速迭代。它**不能替代**原版的完整正确性测试（`--simulate` 不带 `--quick` 会跑 128/256 通道组合和 224×224 大图；在 CPU 模拟器上 224×224 会非常慢，建议先用 `--quick` 调通，再在 legion/硬件上跑全量）。
+- 在模拟模式下可以用 `nl.device_print(str, tensor)` 打印 kernel 内的中间张量帮助调试（见原版提示）。
 
-**What you need to do:**
-1. Run the above `vector_add_tiled` implementation where *row_chunk = 1* with a vector size of 25600 (*this may take a couple minutes*). You may do so using the following command:
+## 在远程主机 `legion` 上工作
 
-   ```
-   python run_benchmark.py --kernel tiled -n 25600
+`legion` 有 24 个逻辑核，CPU 模拟比本机快，推荐在 legion 上跑较重的正确性测试。流程与其它作业相同：
+
+1. 在**本机**仓库根目录运行同步脚本（需要 `ssh legion` 可登录、两端有 `rsync`）：
+
+   ```bash
+   ./scripts/check_legion.sh
    ```
 
-   What was the execution time in microseconds (μs)?
+   它把当前源码/脚本/文档复制到远端一个**新的** `/tmp/asst4-trainium2.XXXXXXXX` 快照（不复制 `.git`、`__pycache__`、`.neff/.ntff`），没有 `trainium` 环境时会先运行 `scripts/install_env.sh`，打印 `machine_info.sh`，然后依次跑 `part1` 的三个 `--simulate` 冒烟测试和 `part2/test_harness.py --simulate --quick`（起始代码后两者失败是预期的）。脚本最后打印快照路径。
 
-2. Remember that the maximum partition size (number of rows) that can be loaded at once on a NeuronDevice is 128. Inside `kernels.py`, change `vector_add_tiled` so that it uses *row_chunk = 128*. Record the execution time in microseconds (μs) for `vector_add_tiled` with the *row_chunk = 128* operating on a vector size of 25600. How much faster is `vector_add_tiled` on a vector size of 25600 when *row_chunk = 128* compared to when *row_chunk = 1*? Why do you think it is faster?  (*Hint:* you should think of the execution as loading `ROW_CHUNK` elements in parallel from HBM and then performing a `ROW_CHUNK` wide vector add on the vectors in SBUF.)
-	
-3. Try running `vector_add_tiled` on vector sizes of 25600 when *row_chunk = 256*. You should see an error. In one sentence, explain why you get an error when trying to run *row_chunk = 256*.
+2. 登录并在快照目录工作：
 
-### Step 2a: Improved Data Streaming (4 points)
-
-So far, we have been able to exploit the fact that the Vector Engine can perform computation with all 128 vector lanes in parallel, with each lane streaming a single element to/from a single SBUF/PSUM partition.
-
-However, we can improve performance further by streaming more elements across the free dimension. To do that, let's think more about Direct Memory Access (DMA) transfers. You should think of a DMA transfer, i.e. a call to `nisa.dma_copy`, as a single asynchronous operation that moves a block of data from HBM to SBUF or vice versa.
-
-Each NeuronCore has 16 DMA engines that can all work on different data transfer operations in parallel. The caveat is that there is an overhead cost when setting up a DMA transfer and assigning DMA engines to work on them. In order to reduce this setup overhead, efficient implementations should aim to move a large amount of data in each transfer to amortize DMA transfer overhead.
-
-Although the first dimension (partition dimension) of a SBUF tensor can be no greater than 128, the second dimension for a single SBUF vector instruction can be up to 64K elements. This means that it is possible to use a single instruction to load 128 * 64k = 8192k elements from HBM to SBUF. Furthermore, we can perform vector addition on two 8192k element SBUF tiles in a single `nisa.tensor_tensor` instruction. Therefore, rather than performing a `nisa.dma_copy` for each 128 element chunk of a vector, we should should instead move many 128-row chunks with each DMA transfer request. This streamlined approach allows us to amortize the setup time required for transferring data.
-
-In order to improve DMA transfer overhead, we will need to reshape our vectors so they are two-dimensional tiles, rather than linearized arrays. In Assignment 3, we worked with CUDA thread blocks partitioned across an entire image, and in order to map CUDA threads to image pixels we flattened our grid by calculating a thread’s global linear index. You can think about the reshaping process for the NeuronCore as the inverse: the goal is to turn a single-dimension vector into a dense 2D matrix. NumPy comes with a built-in [reshape function](https://numpy.org/doc/stable/reference/generated/numpy.reshape.html) allowing you to reshape arrays into the shape of your choosing. 
-
-<p align="center">
-  <img src="/handout/non_reshaped_DMA.png" width=48% height=48%>
-  <img src="/handout/reshaped_DMA.png" width=48% height=48%>
-</p>
-
-
-Take a look at `vector_add_stream`, which extends `vector_add_tiled` so that there are less DMA transfers:
-```
-@nki.compiler.skip_middle_end_transformations
-@nki.jit
-def vector_add_stream(a_vec, b_vec):
-
-    # Get the total number of vector rows
-    M = a_vec.shape[0]
-
-    # TODO: You should modify this variable for Step 2a
-    FREE_DIM = 2
-
-    # The maximum size of our Partition Dimension
-    PARTITION_DIM = 128
-
-    a_vec_re = a_vec.reshape((PARTITION_DIM, M // PARTITION_DIM))
-    b_vec_re = b_vec.reshape((PARTITION_DIM, M // PARTITION_DIM))
-    out = nl.ndarray(shape=a_vec_re.shape, dtype=a_vec_re.dtype, buffer=nl.hbm)
-
-    # Loop over the total number of tiles
-    for m in nl.affine_range(M // (PARTITION_DIM * FREE_DIM)):
-
-        # Allocate space for a reshaped tile
-        a_tile = nl.ndarray((PARTITION_DIM, FREE_DIM), dtype=a_vec.dtype, buffer=nl.sbuf)
-        b_tile = nl.ndarray((PARTITION_DIM, FREE_DIM), dtype=b_vec.dtype, buffer=nl.sbuf)
-
-        # Load the input tiles
-        nisa.dma_copy(src=a_vec_re[:, m * FREE_DIM : (m + 1) * FREE_DIM], dst=a_tile)
-        nisa.dma_copy(src=b_vec_re[:, m * FREE_DIM : (m + 1) * FREE_DIM], dst=b_tile)
-
-        # Add the tiles together. Note that we must switch to tensor_tensor instead of tensor_scalar
-        res = nisa.tensor_tensor(a_tile, b_tile, op=nl.add)
-
-        # Store the result tile into HBM
-        nisa.dma_copy(src=res, dst=out[:, m * FREE_DIM : (m + 1) * FREE_DIM])
-
-    # Reshape the output vector into its original shape
-    out = out.reshape(a_vec.shape)
-
-    return out
-```
-
-**What you need to do:**
-1. Run the above `vector_add_stream` implementation where *FREE_DIM = 2*. How many microseconds (μs) did it take to run for a vector size of 25600? How much faster is this compared to `vector_add_tiled` with *row_chunk = 128* from Step 1?
-2. The current `vector_add_stream` implementation reduces the number of DMA transfers slightly, but the number of DMA transfers can be reduced further. Inside `kernels.py`, change the value of *FREE_DIM* for `vector_add_stream` to reduce the number of DMA transfers as much as possible on a vector of size 25600.
-
-   What value of *FREE_DIM* did you choose? What was the execution time in microseconds (μs) on a vector size of 25600 for this value of *FREE_DIM*?
-   
-   How much faster is `vector_add_stream` with the *FREE_DIM* number you chose than `vector_add_stream` with *FREE_DIM = 2*? How much faster is `vector_add_stream` with the *FREE_DIM* number you chose than `vector_add_tiled` with *row_chunk = 128*?
-
-### Step 2b: Learning to Use Neuron-Profile (5 points)
-
-There is a trade-off in choosing a tile's free dimension size:
-1. Too small of a tile size exposes significant instruction overhead leading to inefficient engine execution.
-2. Too large of a tile size often leads to inefficient pipelining between engines and high memory pressure in SBUF in cases of data reuse ("memory pressure" means that SBUF may fill up).
-
-Currently, we have explored the benefits of increasing tile sizes to their maximum amount in order for us to amortize instruction overhead and DMA transfer setup / teardown. Now, we will explore why making the free dimension as large as possible is not always the best solution.
-
-For this task, you will need to use the profiling tool for NeuronDevices: `neuron-profile`, which can provide detailed analysis of the performance of an application running on a NeuronCore. In order to run the profiling tool, you must make sure that you ran the install script as detailed in [Environment Setup](#environment-setup) and that you forwarded ports 3001 and 8086 when you ssh'd into your machine. To reiterate on the latter, the command you should have ran is:
-
- `ssh -i path/to/key_name.pem ubuntu@<public_dns_name> -L 3001:localhost:3001 -L 8086:localhost:8086`
- 
- More details about why this is needed can be found in the [cloud_readme.md](/cloud_readme.md).
-
-**What you need to do:**
-1.  This time, we are going to increase the vector sizes by a factor of 10 so that instead of adding 25600 elements we will be adding 256000 elements. This will allow us to see trade offs that comes from dealing with tile sizes that are too large.  
-
-    First, set *FREE_DIM = 2000* in `vector_add_stream`. Now, just like the prior steps we are going to execute our kernel, but this time we are going to save the compiled kernel 
-    into a **.neff** file and the kernel execution trace into a **.ntff** trace file. Let's run `vector_add_stream` on a vector_size of 256000 and save the compiled kernel and 
-    trace into files prefixed with `stream_256k_fd2k` with the following command:
-
-    ```
-    python run_benchmark.py --kernel stream -n 256000 --profile_name stream_256k_fd2k
-    ```
-
-    You should have generated two files: ***stream_256k_fd2k.neff*** and ***stream_256k_fd2k.ntff***. (You might see an error in stdout saying "hw profiler overview not found" -- this is safe to ignore, don't worry.)
-    
-    Now, using a similar workflow run `vector_add_stream` with *FREE_DIM = 1000* on a vector_size of 256000 and save the compiled kernel and trace into files prefixed with 
-    `stream_256k_fd1k`.
-2.  These generated files will allow us to collect kernel execution metrics using the `neuron-profile` tool. These profiling metrics will be very useful for analyzing the 
-    performance of your kernels. Let's look at a brief summary of execution metrics for `vector_add_stream` with *FREE_DIM = 2000* by running the following command:
-
-    ```
-    neuron-profile view --output-format summary-text -n stream_256k_fd2k.neff -s stream_256k_fd2k.ntff
-    ```
-
-    You will see a summarized output consisting of various execution metrics in alphabetical order. Let's look at two specific metrics: 
-    
-     * **dma_transfer_count**: The number of DMA transfers
-     * **total_time**: Kernel execution time in seconds
-
-    What was kernel execution time in seconds when *FREE_DIM = 2000*? How many DMA transfers were made when *FREE_DIM = 2000*?
-    
-    Using the same workflow as before, look at the summary of execution metrics when *FREE_DIM = 1000*.
-    
-    What was kernel execution time in seconds when *FREE_DIM = 1000*? How many DMA transfers were made when *FREE_DIM = 1000*?
-
-3. Although the kernel with *FREE_DIM = 1000* had more DMA transfers, it was faster! Let's analyze why.
-  
-   We can dive deeper into the kernel execution metrics using the GUI functionality of `neuron-profile`. Let's launch the GUI for `vector_add_stream` with *FREE_DIM = 2000* by 
-   running the following command:
-
-   ```
-   neuron-profile view -n stream_256k_fd2k.neff -s stream_256k_fd2k.ntff
+   ```bash
+   ssh legion
+   cd /tmp/asst4-trainium2.XXXXXXXX
+   source ./scripts/env.sh
+   cd part1
+   python3 run_benchmark.py --kernel transpose -n 1024 --simulate
    ```
 
-   After running the command, you will see an output like the following:
+3. 真正的仓库以本机为准。在远端改了代码想保留时，先 `rsync` 回本机再提交：
 
-   `View profile at http://localhost:3001/profile/...`
+   ```bash
+   # 在本机执行（示例）
+   rsync -av legion:/tmp/asst4-trainium2.XXXXXXXX/part1/kernels.py part1/
+   rsync -av legion:/tmp/asst4-trainium2.XXXXXXXX/part2/conv2d.py part2/
+   ```
 
-   Paste this *http* link into a browser of your choice to view more in-depth profiler analytics. (Feel free to ignore any warnings that come up at the top of the page.)
-   
-> [!NOTE]
-> You will only be able to view this if you have correctly forwarded ports 3001 and 8086 when you ssh'd into your machine.
+## Part 0：Trainium2 / NeuronCore 架构速览
 
-   You should see a graph generated from the profiler depicting instructions issued to different engines laid out across time.
-   
-   To make things easier to see for our purposes, go to `View Settings` at the bottom and do the following:
-   * Change `Instructions color group` to `Instruction Type`
-   * Turn off `Show individual NeuronCore layout` under `Timeline display options`
-   * Turn off `Show expanded DMA` under `DMA display options`
-   * Click `Save` at the very bottom.
-   
-   After these steps, the profiler graph should look like this:
+（结合 `handout/trainium_chip.png`、`handout/neuroncore_v3.png`、`handout/memory_hierarchy.png`、`handout/neuron_core.png`、`handout/sbuf_layout.png`、`handout/tensor_engine.png` 阅读；原版 `README.en.md` 的 Part 0 有完整原文。）
 
-   ![Profiler GUI Example](/handout/profiler_gui.png)
-   
-   You can also hover over various events in the graph to see more info. Try hovering over events in the following categories:
-   
-   * **DMA-E79**: Shows DMA Engines moving input and output data to/from the appropriate buffers (count the number of instructions -- does this match the expected number of calls to `nisa.dma_copy`?)
-   * **VectorE**: Shows the Vector Engine adding the two input vectors via `nisa.tensor_tensor` (this should be highlighted in green)
-   * **Pending DMA Count**: Shows the number of pending DMA transfers over time
-   * **DMA Throughput**: Shows the device bandwidth utilization over time
+- 作业用的 `Trn2.3xlarge` 实例有一块 Trainium 设备，包含 **8 个 NeuronCore**；每个 core 有自己的 HBM 和计算引擎，可以看作独立处理器。本作业的 kernel 只跑在**单个 NeuronCore** 上。
+- **内存层次**（从慢到快、从大到小）：
+  - **HBM**（设备主存，约 96 GiB）：kernel 外创建的 NumPy 数组、输入输出张量默认都在 HBM。
+  - **SBUF（State Buffer）**：片上存储，约 28 MiB，带宽远高于 HBM。kernel 里用 `nl.ndarray(..., buffer=nl.sbuf)` 显式分配，再用 `nisa.dma_copy` 在 HBM 和 SBUF 之间搬运。
+  - **PSUM（Partial Sum Buffer）**：更小的片上存储（约 2 MiB），专门存放 Tensor Engine 矩阵乘的结果；Tensor Engine 可以读-加-写 PSUM 中每个地址，适合分块矩阵乘的累加。
+- **计算引擎**：Tensor Engine（128×128 systolic 阵列，读 SBUF、写 PSUM，做矩阵乘/矩阵转置）、Vector Engine（128 宽向量运算，如 `tensor_scalar`、`tensor_tensor`、`tensor_reduce`）、Scalar/GpSimd 引擎等。
+- **软件管理的片上存储**：和 GPU 的“硬件缓存自动搬运”不同，NeuronCore 的 SBUF/PSUM 需要程序（或编译器）显式用 DMA 搬运数据；怎样编排数据搬运是性能的关键。
+- **SBUF 的二维布局**：SBUF/PSUM 中的张量是二维的 `(P, F)`：
+  - 第一维是 **partition 维**（`P`），硬件沿它并行处理，**大小最多 128**；
+  - 第二维是 **free 维**（`F`），单条向量指令的 free 维最大 64K 个元素。
+  - 所以 `vector_add_naive` 里一维向量只能当 partition 维，长度最多 128；更长就要分块/reshape。
+- **NKI 编程模型**：kernel 是 Python 函数，加 `@nki.jit`（类似 CUDA `__global__`）和 `@nki.compiler.skip_middle_end_transformations`（关闭一些可能改变行为的中端优化，便于调试）。函数参数是 HBM 中的张量；kernel 内用 `nl.ndarray` 分配 HBM/SBUF/PSUM 张量，用 `nisa.dma_copy` 搬数据，用 `nisa.*` 做计算，用 `nl.affine_range`（无迭代间依赖，编译器可激进优化）或 `nl.sequential_range`（有循环携带依赖）循环。
+- 在模拟器里，NKI 操作按语义在 CPU 上执行，方便验证结果；它**不会**告诉你真实耗时或 DMA/引擎并行情况。
 
-   Now, in your terminal press `ctrl-c` to exit the current `neuron-profile view`. Note that you can still view the GUI analytics for `vector_add_stream` with *FREE_DIM = 2000* in your browser as they have been temporally stored in a database. Following the same workflow, launch the GUI analytics for `vector_add_stream` with *FREE_DIM = 1000*.
+## Part 1：向量加与矩阵转置（30 分）
 
-4. After analyzing the GUI analytics graph for `vector_add_stream` with both *FREE_DIM = 2000* and *FREE_DIM = 1000*, briefly explain why FREE_DIM = 1000 has a faster execution 
-   time than FREE_DIM = 2000 even though it required more DMA transfers (*Hint:* pipelining).
+代码在 `part1/kernels.py`，测试/基准脚本在 `part1/run_benchmark.py`。
 
-   Feel free to also play around with various functionalities in the `neuron-profile` GUI. You may also want to look at the `Summary` tab located at the bottom toolbar. This tab displays the same brief summary of execution metrics we saw when running  
-   `neuron-profile view --output-format summary-text ...` in Question 2. Feel free to learn more about `neuron-profile` functionality from the [user guide](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/tools/neuron-sys-tools/neuron-profile-user-guide.html) and interesting performance metrics for NKI kernels from the [NKI performance guide](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/nki_perf_guide.html).
+### 先读 `vector_add_naive`
 
-### Step 3: Matrix Transpose (15 points = 10 coding + 5 writeup (+ 1 EC))
-### Matrix Operations on a NeuronCore
-Before you begin, we will demonstrate how to perform matrix operations on a NeuronCore. As discussed earlier, a NeuronCore is equipped with various compute engines, each optimized for specific types of arithmetic operations. The Tensor Engine on Trainium is specifically designed to accelerate these matrix operations, such as matrix multiplication and matrix transpose. 
+`vector_add_naive(a_vec, b_vec)` 展示了一个 NKI kernel 的标准三步：
 
-<p align="center">
-  <img src="/handout/tensor_engine.png" width=60% height=60%>
-</p>
+1. 在 HBM 分配输出 `out = nl.ndarray(shape=a_vec.shape, dtype=a_vec.dtype, buffer=nl.hbm)`；
+2. 在 SBUF 分配 `a_sbuf`、`b_sbuf`（shape `(N, 1)`），用 `nisa.dma_copy(src=a_vec, dst=a_sbuf)` 从 HBM 搬到 SBUF；
+3. 用 `nisa.tensor_scalar(a_sbuf, nl.add, b_sbuf)` 做向量加（第二个操作数是向量或标量）；再 `nisa.dma_copy(src=res, dst=out)` 写回 HBM。
 
-The above image depicts the architecture of the Tensor Engine. The Tensor Engine is built around a 128x128 [systolic processing array](https://gfxcourses.stanford.edu/cs149/fall25/lecture/proghardware/slide_10) which streams matrix data input from SBUF (on-chip storage) and writes the output to PSUM (also on-chip storage). Like SBUF, PSUM is fast on-chip memory, however it is much smaller than SBUF (2MiB vs 28 MiB) and serves a dedicated purpose of storing matrix multiplication results computed by the Tensor Engine. The Tensor Engine is able to read-add-write to every address in PSUM. Therefore, PSUM is useful when executing large matrix multiplications in a tiled manner, where the results of each matrix multiply are accumulated into the same output tile.
+因为一维向量只有一个维度、它被当作 partition 维，所以这个 kernel 只能处理 ≤128 个元素。
 
-### Writing the kernel
-Here you'll try writing your own baby kernel for transposing a matrix using the tensor engine before moving on to a more complicated kernel involving actual matmuls in Part 2. Take a look at the starter code in `kernels.py`. Your kernel should accept a single 2D tensor of shape (M, N) as input and return a 2D tensor of shape (N, M). The only restriction on M and N is that both are divisible by 128, the maximum partition dimension.
+### Step 1（6 分）：`vector_add_tiled` 的 `ROW_CHUNK`
 
-```
-@nki.compiler.skip_middle_end_transformations
-@nki.jit
-def matrix_transpose(a_tensor):
-    M, N = a_tensor.shape
-    out = nl.ndarray((N, M), dtype=a_tensor.dtype, buffer=nl.shared_hbm)
-    tile_dim = 128
+- `vector_add_tiled` 用循环按 `ROW_CHUNK` 行一块地搬入/计算/写回。起始值 `ROW_CHUNK = 1` 是正确的，但每次 `dma_copy` 只搬 1 个元素，循环 `M // ROW_CHUNK` 次，效率极低。
+- **你的任务**：把 `ROW_CHUNK` 改成 **128**（partition 维上限），然后验证正确性：
 
-    assert M % tile_dim == N % tile_dim == 0, "Matrix dimensions not divisible by tile dimension!"
+  ```bash
+  cd part1
+  python3 run_benchmark.py --kernel tiled -n 1024 --simulate
+  ```
 
-    # TODO: Your implementation here. The only compute instruction you should use is `nisa.nc_transpose`.
+  （`M` 必须能被 `ROW_CHUNK` 整除；`1024 = 128×8` 可以。模拟器上也可以试 `-n 25600`，会慢一些。）
+- 原题要你用 `-n 25600` 在真实硬件上测 `ROW_CHUNK=1` 和 `=128` 的耗时并解释为什么 128 更快（提示：一次搬运 128 个元素，partition 维 128 个 lane 并行处理，DMA 次数和循环次数都从 25600 降到 200）；没有硬件时请结合架构原理解释，并在报告里说明数字来自硬件或无法测量。
+- 原题还问：把 `ROW_CHUNK` 改成 **256** 为什么报错？用一句话回答即可（提示：partition 维最大 128）。在模拟器里也可以实际试一下 `ROW_CHUNK = 256` 看编译器报错。
 
-    return out
-```
+### Step 2a（4 分）：`vector_add_stream` 的 `FREE_DIM`
 
-To actually perform the transpose, you must call [nisa.nc_transpose](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/api/generated/nki.isa.nc_transpose.html#nki.isa.nc_transpose), which is a built-in instruction that uses the Tensor Engine to transpose tiles of size up to 128x128, storing the result in PSUM. You are **not** allowed to use other compute instructions, including `nisa.dma_tranpose` or `nl.transpose`. (Memory instructions, including `nisa.dma_copy` and `nl.ndarray`, are of course allowed.)
+- `vector_add_stream` 把一维向量 `reshape((PARTITION_DIM, M // PARTITION_DIM))` 成二维（`PARTITION_DIM = 128`），每次用 `dma_copy` 搬一个 `(128, FREE_DIM)` 的 tile，并用 `nisa.tensor_tensor(a_tile, b_tile, op=nl.add)` 做逐元素加。这样每条 DMA 搬运 128×FREE_DIM 个元素，DMA 的建立/拆除开销被摊薄，也减少了 DMA 传输次数。
+- **你的任务**：在 `FREE_DIM = 2` 时先验证正确性：
 
-Since you will be transposing matrices much larger than 128x128, your kernel should manage the movement of data tiles to and from HBM/SBUF. It might be useful to revisit the vector addition kernels from earlier to see how they allocate and move data.
+  ```bash
+  python3 run_benchmark.py --kernel stream -n 1024 --simulate
+  ```
 
-> [!TIP]
-> `nisa.dma_copy` only works on tensors in SBUF/HBM. Since the output of `nisa.nc_transpose` is a PSUM tile, you'll need to copy it to SBUF first. You might find [`nisa.tensor_copy`](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/api/generated/nki.isa.tensor_copy.html#nki.isa.tensor_copy) useful for this.
+  然后选一个**尽量大的 `FREE_DIM`** 来减少 DMA 次数（原题对 `M = 25600`）。约束：
+  - 循环是 `for m in nl.affine_range(M // (PARTITION_DIM * FREE_DIM))`，索引是 `[:, m*FREE_DIM : (m+1)*FREE_DIM]`；如果 `FREE_DIM` 不整除 `M // PARTITION_DIM`，会丢掉尾部元素、结果错误。对 `M = 25600`，`M // 128 = 200`，所以 `FREE_DIM` 必须整除 200；
+  - 单条向量指令的 free 维上限是 64K；SBUF 容量 28 MiB，要能放下 `a_tile`、`b_tile`、`res`（每个 tile 是 `128 × FREE_DIM` 个元素；例如 `FREE_DIM=200` 时每个 tile 100 KiB）。
+  - 因此可以取 `FREE_DIM = 200`（一次 tile 就覆盖全部 25600 个元素）。注意如果改了 `FREE_DIM`，测试时 `-n` 要满足整除关系（例如 `-n 25600`，或 `-n 1024` 时 `FREE_DIM` 要整除 `1024 // 128 = 8`，如 `FREE_DIM=8`）。
+- 原题问：`FREE_DIM=2` 时的耗时、以及你选的 `FREE_DIM` 相比 `FREE_DIM=2` 和相比 `ROW_CHUNK=128` 的加速比。这些耗时数字需要 Trainium2 硬件；在模拟器上验证“结果正确（`np.allclose`）”和“DMA 次数随 `FREE_DIM` 增大而减少（数一数循环次数：`M // (128*FREE_DIM)` 轮，每轮 3 次 `dma_copy`）”。
 
-**What you need to do:**
-1.  Fill in the kernel with your implementation. Then test it on a 1024x1024 matrix by running
-    ```
-    python run_benchmark.py --kernel transpose -n 1024
-    ```
-    and record the execution time in microseconds (μs).
-2. Without using a profiler, do you think your kernel is memory-bound or compute-bound? Explain your answer. Then, confirm it by profiling your code the same way you did with `vector_add_stream`. (You may include a screenshot, but please provide a written description of how it validates your answer.)
-3.  **(Extra credit, 1 pt)** Optimize your implementation to minimize latency. To obtain credit, you should be able to hit <700 μs on a 4096x4096 transpose. Make sure you measure latency *without* passing `--profile_name` (the profiler changes execution time).
+### Step 2b（5 分）：`neuron-profile`（需要 Trainium2 硬件）
 
-    Feel free to experiment with other APIs besides `nisa.nc_transpose` for this part. Please also submit a brief writeup explaining how you identified performance bottlenecks and addressed them.
+这一节学习用 `neuron-profile` 看 kernel 执行轨迹和指标。**本机/legion 无法运行**（没有 Trainium 硬件、没有 `neuron-profile`、也没有 `install.sh` 安装的 InfluxDB 和 AWS Neuron 虚拟环境）。在有硬件的 AWS 实例上按原版 `README.en.md` 做：
 
-## Part 2: Implementing a Fused Convolution - Max Pool Layer (70 points)
+1. 把 `vector_add_stream` 的 `FREE_DIM` 设为 2000（向量长度 256000 = 128×2000，正好 1 个 tile），用 `python3 run_benchmark.py --kernel stream -n 256000 --profile_name stream_256k_fd2k` 生成 `stream_256k_fd2k.neff`/`.ntff`；再设 `FREE_DIM=1000` 生成 `stream_256k_fd1k.*`。
+2. 用 `neuron-profile view --output-format summary-text -n ... -s ...` 看 `dma_transfer_count`（DMA 次数）和 `total_time`（kernel 时间）。
+3. 用 `neuron-profile view -n ... -s ...` 打开 GUI（需要 ssh 端口转发 3001/8086），按原版步骤调整显示，观察 DMA-E79、VectorE、Pending DMA Count、DMA Throughput 等。
+4. 原题问：为什么 `FREE_DIM=1000` 虽然 DMA 次数更多却比 `FREE_DIM=2000` 快？——这是关于**流水线（pipelining）**的问题：一个大 tile 意味着一次搬完所有数据才开始算（DMA 与计算难以重叠），而拆成两个 tile 后，后一个 tile 的 DMA 可以与当前 tile 的向量计算重叠；此外过大的 tile 会增加 SBUF 压力。没有硬件的同学可以只回答概念部分，并注明没有实测数据。
 
-Now that you’ve learned how to efficiently move data on a NeuronCore, it is time to program an actual Trainium kernel yourself. In this section, your task is to implement a kernel that performs both convolution and an operation called "max pooling". As we discussed in class, these two operations are a fundamental component of modern Convolutional Neural Networks (CNNs), which are extensively used for computer vision tasks. An important detail is that your implementation of these two operations will be "fused", mean you will implement the computation on Trainium without dumping intermediate values to off-chip HBM. 
+### Step 3（15 分 = 10 代码 + 5 报告，另有 1 分性能加分）：`matrix_transpose`
 
-### An NKI Matrix Multiplication Kernel
+- 目标：实现 `matrix_transpose(a_tensor)`，输入 `(M, N)`，输出 `(N, M)` 的转置；`M`、`N` 都是 128 的倍数。
+- 允许的计算指令**只有** Tensor Engine 的 `nisa.nc_transpose`（128×128 或更小的 tile 的 PF 转置：把 partition 维和 free 维交换）。**不允许**用 `nisa.dma_transpose`、`nl.transpose` 等其他计算指令。`nisa.dma_copy`、`nl.ndarray` 等数据搬运/分配当然可以用。
+- 提示（NKI 2.21 语义）：
+  - `nisa.nc_transpose(data)` 的输入是 SBUF 中的 tile（例如 `(128, 128)`），结果在 **PSUM** 中；
+  - `nisa.dma_copy` 用于 HBM↔SBUF；把 PSUM 结果复制到 SBUF 可以用 `nisa.tensor_copy(src=psum_tile, dst=sbuf_tile)`，或者按文档用返回形式（默认返回 SBUF 的 tile，除非赋给预声明的 PSUM tile）；
+  - 用两重 `nl.affine_range` 循环遍历 tile：`for i in nl.affine_range(M // 128): for j in nl.affine_range(N // 128):`。读入 `a_tensor[i*128:(i+1)*128, j*128:(j+1)*128]`，转置后写到 `out[j*128:(j+1)*128, i*128:(i+1)*128]`（注意输出坐标交换！）。
+  - `nc_transpose` 的完整文档可以在 Python 里用 `help(nisa.nc_transpose)` 查看。
+- 验证正确性（模拟器）：
 
-Recall that the Vector Engine has the capability to operate on SBUF tiles of size (128, 64k). However, the Tensor Engine contains unique SBUF tile size constraints which differ to that of the Vector Engine. Suppose we want the Tensor Engine to perform the matrix multiplication C = A x B, where A and B are located in SBUF, and the result C is stored in PSUM. Trainium imposes the following constraints. 
-  - Matrix A - the left-hand side tile - can be no bigger than (128, 128)
-  - Matrix B - the right-hand side tile - can be no bigger than (128, 512).
-  - The output tile C in PSUM is restricted to a size of (128, 512).
+  ```bash
+  cd part1
+  python3 run_benchmark.py --kernel transpose -n 128 --simulate
+  python3 run_benchmark.py --kernel transpose -n 1024 --simulate
+  ```
 
-Given the constraints of the Tensor Engine, implementing matrix multiplication for arbitrary matrix dimensions on Trainium requires tiling the computation so it is performed as a sequence of matrix multiplications on fixed-size tiles. (This is similar to how vector addition in part 1 was tiled to work for large input vector sizes). The example below, which we modified from the [NKI tutorials](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/tutorials), demonstrates how to implement matrix multiplication using a tiled approach, where the tiles are sized to meet the Trainium Tensor engines tile size constraints. Note: a description of the code is provided after the code listing.
+  正确时打印 `Correctness passed? True`，并跳过性能测试。`-n 128` 只有一个 tile（1×1），`-n 1024` 有 8×8 个 tile，能发现坐标写反等错误。
+- 报告题 2：不看 profiler，你认为你的 kernel 是 memory-bound 还是 compute-bound？解释；然后在硬件上用 `neuron-profile` 验证（例如看 DMA Throughput、引擎利用率与时间线；没有硬件就写清论证，并说明需要硬件验证）。
+- 加分（1 分，需要硬件）：优化到 4096×4096 转置 < 700 μs（不传 `--profile_name` 时测），并写简短说明。
 
-```
-@nki.compiler.skip_middle_end_transformations
-@nki.jit
-def nki_matmul_tiled_(lhsT, rhs, result):
-  """NKI kernel to compute a matrix multiplication operation in a tiled manner"""
+## Part 2：实现融合的 Convolution + MaxPool 层（70 分 = 10 正确性 + 50 性能 + 10 报告）
 
-  K, M = lhsT.shape
-  K_, N = rhs.shape
-  assert K == K_, "lhsT and rhs must have the same contraction dimension"
+只改 `part2/conv2d.py` 里的 `fused_conv2d_maxpool`。参考实现在 `part2/conv2d_numpy.py`（PyTorch/NumPy），测试在 `part2/test_harness.py`。
 
-  # Maximum free dimension of the stationary operand of general matrix multiplication on tensor engine
-  TILE_M = nl.tile_size.gemm_stationary_fmax  # 128
+### 规格
 
-  # Maximum partition dimension of a tile
-  TILE_K = nl.tile_size.pmax  # 128
-
-  # Maximum free dimension of the moving operand of general matrix multiplication on tensor engine
-  TILE_N = nl.tile_size.gemm_moving_fmax  # 512
-
-  # Use affine_range to loop over tiles
-  for m in nl.affine_range(M // TILE_M):
-    for n in nl.affine_range(N // TILE_N):
-      # Allocate a tensor in PSUM
-      res_psum = nl.zeros((TILE_M, TILE_N), nl.float32, buffer=nl.psum)
-
-      for k in nl.affine_range(K // TILE_K):
-        # Declare the tiles on SBUF
-        lhsT_tile = nl.ndarray((TILE_K, TILE_M), dtype=lhsT.dtype, buffer=nl.sbuf)
-        rhs_tile = nl.ndarray((TILE_K, TILE_N), dtype=rhs.dtype, buffer=nl.sbuf)
-
-        # Load tiles from lhsT and rhs
-        nisa.dma_copy(dst=lhsT_tile, src=lhsT[k * TILE_K:(k + 1) * TILE_K, m * TILE_M:(m + 1) * TILE_M])
-        nisa.dma_copy(dst=rhs_tile, src=rhs[k * TILE_K:(k + 1) * TILE_K, n * TILE_N:(n + 1) * TILE_N])
-
-        # Accumulate partial-sums into PSUM
-        res_psum += nisa.nc_matmul(lhsT_tile[...], rhs_tile[...])
-
-      # Copy the result from PSUM back to SBUF, and cast to expected output data-type
-      res_sb = nl.copy(res_psum, dtype=result.dtype)
-      nisa.dma_copy(dst=result[m * TILE_M:(m + 1) * TILE_M, n * TILE_N:(n + 1) * TILE_N], src=res_sb)
+```python
+fused_conv2d_maxpool(X, W, bias, pool_size=1)
 ```
 
-Let's break down the components of the kernel which computes the matrix multiply: `result = lhsT x rhs`.
+- `X`：`(batch_size, in_channels, input_height, input_width)`，`in_channels` 是 128 的倍数；
+- `W`：`(out_channels, in_channels, filter_height, filter_width)`，`out_channels` 是 128 的倍数，`filter_height == filter_width`（测试里是 3），权重可以完整放进 SBUF；
+- `bias`：`(out_channels,)`；
+- `pool_size`：1 或 2（同时是池化窗口和步长）；保证 `(input_height - filter_height + 1) % pool_size == 0`（宽度同理）。
+- 输出：`(batch_size, out_channels, out_pool_height, out_pool_width)`，其中
+  `out_height = input_height - filter_height + 1`，`out_width = input_width - filter_width + 1`，
+  `out_pool_height = out_height // pool_size`，`out_pool_width = out_width // pool_size`。
+- 卷积步长固定为 1，不需要处理 padding（测试不会传 padding）。
+- `pool_size = 1` 时 maxpool 是恒等操作，此时就是普通卷积。
 
-  - Input Tensors:
-      - `lhsT` is the left-hand-side matrix. But the matrix is provided in a __transposed format__ with shape `[K,M]`, where both `K` and `M` are multiples of 128.
-      - `rhs` is the right-hand-side matrix, with shape `[K,N]`, where `K` is a multiple of 128, and `N` is a multiple of 512.
-      - `result` is the output matrix of shape `[M,N]`
-      - In matrix multiplication, the **contraction dimension** refers to the column dimension of the left-hand matrix and the row dimension of the right-hand matrix. For example, say 
-        we have the following matrix multiplication: `A x B = C`. The matrix `A` has shape  
-        `[M, N]` and the matrix `B` has shape `[N, M]`. The shape of `C` is then `[M, M]`. 
-        Thus, the dimensions that were eliminated was the column dimension of `A` and the row dimension of `B`.
-      - Please note that in the `nki_matmul_tiled_` example above, the matrix is in transposed form, where `lhsT=A^T`. The `nisa.nc_matmul` takes `lhsT=A^T` and `rhs=B` as argument and returns `A x B`.
-  - Tile Dimensions:
-      - The tile sizes are set based on the constraints of the tensor engine matrix multiplication operation, as described [here](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/api/generated/nki.isa.nc_matmul.html).
-        - `TILE_M`: 128 — Tile size for the `M` dimension.
-        - `TILE_K`: 128 — Tile size for the `K` dimension.
-        - `TILE_N`: 512 — Tile size for the `N` dimension.
-  - Looping Over Tiles:
-      - The kernel uses `affine_range` loops to iterate over tiles along the `M` and `N` dimensions of the `result` matrix.
-      - For each output tile of shape `(TILE_M, TILE_N)`, it allocates a temporary partial sum tensor `res_psum` in PSUM memory.
-  - Loading Tiles:
-      - For each output tile, tiles of `lhsT` and `rhs` are loaded into the on-chip SBUF memory for efficient access.
-      - `lhsT_tile` is loaded with a slice of shape `[TILE_K, TILE_M]`, and `rhs_tile` is loaded with a slice of shape `[TILE_K, TILE_N]`.
-  - Matrix Multiplication:
-      - A partial matrix multiplication is performed using the loaded tiles and partial results are accumulated into `res_psum`.
-  - Storing Results:
-      - Once the tiles for a given result block are fully computed, the partial sums in `res_psum` are copied to SBUF and cast to the required data type.
-      - The final result is stored back into the `result` tensor at the corresponding position.
+### 算法思路：把卷积写成多次矩阵乘
 
-> Note that we've replaced `nl.matmul()` and `nl.load()/nl.store()` with `nisa.nc_matmul()` and `nisa.dma_copy()` from the online tutorial. This lowers the nki.lang APIs to nki.nisa. We recommend using nki.isa APIs for any compute instructions. This has more deterministic behaviour on how it is lowered, and less unexpected behavior that may cause bogus compilation errors. 
+原版 README 给了一种适合 Trainium 的分解（与课上“im2col 每个 patch 一行”的方法不同）：
 
-In summary, this tiled implementation handles large matrix dimensions by breaking them into hardware-compatible tile sizes. It leverages specialized memory buffers (i.e., PSUM) to minimize memory latency and optimize matrix multiplication performance. You can read more about NKI matrix multiplication [here](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/tutorials/matrix_multiplication.html).
+- 把输入的空间维展平：把 `X[b]` 看成 `(in_channels, input_height * input_width)`（或者按行/块重排成适合硬件的形式）。
+- 把权重按 filter 位置 `(i, j)` 切片：`W[:, :, i, j]` 形状 `(out_channels, in_channels)`，转置成 `(in_channels, out_channels)`（因为 `nisa.nc_matmul(lhsT, rhs)` 计算的是 `lhsT^T @ rhs`，第一个参数是转置形式！）。
+- 对每个 `(i, j)`：
+  - 把输入空间位置平移 `(i, j)`（`input_shifted`）后与对应的权重切片做矩阵乘，形状 `(out_channels, ...)`；
+  - 把 9 个 `(i, j)` 位置的矩阵乘结果累加起来就是卷积输出（`Σ_{i,j} W_slice @ X_shifted`）。
+- 最后加 `bias`（每个 out_channel 一个标量），再按 `pool_size` 做 maxpool，**整个过程中间结果尽量留在片上（SBUF/PSUM），不写回 HBM**——这就是“融合”。
 
-### Convolution Layer Overview
+### 硬件约束（NKI 2.21 / Tensor Engine）
 
-Let’s now turn our focus to the convolution layer. Recall the [convolution operation](https://gfxcourses.stanford.edu/cs149/fall25/lecture/dnninference/slide_26) discussed in class. It involves sliding a filter across an __input feature map__, where at each position the filter interacts with the overlapping input region. In each overlapping region, element-wise multiplications are performed between the filter weights and the input region region values. The results of these element-wise multiplications are then added together, producing a single value for the corresponding position in the output feature map. This process captures local spatial patterns and relationships among neighboring features.
+- `nisa.nc_matmul(stationary, moving)` 计算 `stationary^T @ moving`：
+  - 两者都必须在 **SBUF**；输入类型支持 float32/float16 等；累加和结果在 float32，写入 **PSUM**；
+  - `stationary`（左矩阵的转置形式）tile 形状 `(K, M)`，最大 `(128, 128)`；
+  - `moving`（右矩阵）tile 形状 `(K, N)`，最大 `(128, 512)`；
+  - 输出 PSUM tile 形状 `(M, N)`，最大 `(128, 512)`。
+  - 参考原版 README 中的 `nki_matmul_tiled_` 示例：`TILE_M = nl.tile_size.gemm_stationary_fmax`（128）、`TILE_K = nl.tile_size.pmax`（128）、`TILE_N = nl.tile_size.gemm_moving_fmax`（512）；输出分块循环 `m, n`，规约维循环 `k` 在 PSUM 中累加 `res_psum += nisa.nc_matmul(lhsT_tile, rhs_tile)`，最后 `nl.copy(res_psum, dtype=...)` 转回 SBUF 再 `dma_copy` 写 HBM。
+- 因为 `in_channels`、`out_channels` 都是 128 的倍数，可以沿它们分块；`H*W` 不一定被 512 整除，需要处理尾部（mask 或缩小循环上下界），测试保证空间尺寸和 filter 能整除（`out_height % pool_size == 0`）。
+- 大图 `224×224` 的数据放不进 28 MiB SBUF，必须分块（tile）处理，比如每次处理一部分输出通道 × 一部分输出空间；小图 `32×16` 也建议用通用的分块写法，不要假设整图能放下。
+- 权重可以完整放在 SBUF：可以考虑在 kernel 开头一次性 `dma_copy` 权重（和 bias）到 SBUF，反复使用；或者按需搬。
 
-<p align="center">
-  <img src="/handout/convolution.png" width=55% height=55%>
-</p>
+### 实现步骤建议（从易到难）
 
-The input feature map often consists of multiple channels. For example, an image usually contains three RGB channels (red, green, and blue). In this case, instead of only computing a weighted sum over the 2D spatial region, the convolution computes the weighted sum of both the 2D spatial region and channel depth. The image below depicts an example of a convolution layer being performed on a 32x32 input image with three RGB channels. In the image, a 5x5x3 filter is applied on the 32x32x3 image to produce a 28x28x1 output feature map.
+1. **最小可用版本**：先支持小图、无 bias、`pool_size=1`。用模拟器的 `--quick` 验证：
 
-<p align="center">
-  <img src="/handout/cs231n_convolution.png" width=55% height=55%>
-  <br>
-  <em>Source: CS231N https://cs231n.stanford.edu/slides/2025/lecture_5.pdf </em>
-</p>
+   ```bash
+   cd part2
+   python3 test_harness.py --simulate --quick
+   ```
 
-__As seen in the image, each filter produces a single channel of output.__ To generate multiple output channels, multiple filters are applied to the input featuer map. In addition to this, each convolution filter also contains a scalar bias value that is to be added to each weighted sum. 
+   目标：看到 `Passed 😎`，然后 `[simulate] Skipping performance ...`。
+2. **支持任意 batch**：外层循环 `for b in nl.affine_range(batch_size)`，对 `X[b]` 做同样的计算；每个 batch 的输出写到 `X_out[b]`。
+3. **支持更大的图（224×224）**：把输出按空间维和/或通道维分块，每块只加载需要的输入区域到 SBUF，计算结果写回 HBM。保证分块覆盖整个输出而不越界。
+4. **加 bias**：在卷积累加完、maxpool 之前，把 bias 广播加到每个输出通道的每个空间位置（`nisa.tensor_tensor`，或先 reshape 成 `(out_channels_tile, 1)` 再广播；注意 NKI 2.21 的广播规则要求 partition 维一致）。
+5. **融合 maxpool**：`pool_size=2` 时，对每个卷积输出 tile 的 2×2 空间窗口取最大值（`nisa.tensor_reduce(nl.max, ...)` 沿 free 维做规约，或 reshape/重排后比较）。注意 maxpool 会改变空间尺寸（`out_height = conv_height // pool_size`），写回 `X_out` 时坐标要对应；`pool_size=1` 时直接写出卷积结果。
+6. **优化（需要硬件才能量化）**：调整循环顺序使中间结果留在 PSUM、减少 HBM 往返；复用权重；考虑 `float16` 输入/输出（测试会对 float32 和 float16 都测性能，且 float16 阈值更严）；用 `--profile_name`/`neuron-profile` 找 Tensor Engine 空闲阶段；考虑小图的额外优化（原版加分题：`nisa.nc_matmul` 的 moving 可以接受 >2D 张量等）。
 
-The input and output of the convolution operator can be summarized as follows (ignoring bias for now):
+### 测试
 
-<p align="left">
-  <img src="/handout/conv2d_summary.png" width=50% height=50%>
-</p>
-
-Additionally, a [convolution layer](https://pytorch.org/docs/stable/generated/torch.nn.functional.conv2d.html) can take in additional hyper-parameters such as padding and stride in addition to an input feature map, filter weights, and scalar bias. However, we have *simplified the constraints of your convolution* to make implementation easier for you. You need **only to support a stride of 1**, and you do **not have to worry about padding** as we will pad the input feature map for you before it is passed into your kernel.
-
-### Mapping Convolution to Matrix Multiplication
-
-Now, our objective is to map the convolution operator onto the high-performance matrix operations supported by the Trainium's Tensor engine. To do this, we can compare the mathematical formulation of convolution with matrix multiplication.
-
-**Conv2D:**
-
-<p align="center">
-  <img src="/handout/conv2d_formula.png" width=65% height=65%>
-</p>
-
-**Matrix Multiplication:**
-
-<p align="center">
-  <img src="/handout/matmul_formula.png" width=25% height=25%>
-</p>
-
-In class we discussed one way to convert convolution with many filters into a single large matrix multiplication.  We'll do the same thing here, but take a different approach that yields an efficient implementation on Trainium.  In this approach the convolution operation is formulated as a series of independent matrix multiplications. A visual illustration of this formulation is shown below.
-
-> [!NOTE]
-> **This is a different conv -> matmul reduction than the one described in lecture that creates a separate row for every spatial patch.**
-
-<p align="center">
-  <img src="/handout/conv2d_matmul_diagram.png" width=100% height=100%>
-</p>
-
-In this approach, the height and width dimensions of the input feature map are flattened into a single dimension, reshaping the input to `(Height × Width) × Input Channels​`. This reshaped input is then multiplied by each position of the filters, where `i` and `j` respectively range from `0` to `Filter Height - 1` and from `0` to `Filter Width - 1`. Each filter slice has a shape of `Input Channels × Output Channels`, and the resulting matrix multiplication contracts along the `Input Channels` dimension. To align the input with each filter slice, the input must be shifted by an offset corresponding to the filter’s current position `(i, j)`. The results of these matrix multiplications are accumulated to produce the output tensor.
-
-Below is the pseudocode for the described algorithm:
-```
-- Have the input image with shape (Input Channels, Image Height * Image Width)
-- Have the filter weights with shape (Filter Height, Filter Weight, Input Channels, Output Channels)
-- Initialize the output to appropriate shape of (Output Channels, Output Height * Output Width)
-
-# Iterate over the filter height
-for i in range(Filter_Height):
-    # Iterate over the filter width
-    for j in range(Filter_Width):
-
-        # Shift the Input tensor by (i, j) to align with the filter's current position
-        input_shifted = shift(input, (i, j))
-
-        # Perform matrix multiplication between the input and the filter slice
-        # Note that this is a full matmul, without limit on input sizes
-        output += matmul(transpose(weight[i,j,:,:]), input_shifted)
+```bash
+cd part2
+python3 test_harness.py --simulate --quick                 # 快速正确性（小配置）
+python3 test_harness.py --simulate --quick --test_maxpool  # 快速正确性 + bias + maxpool
+python3 test_harness.py --simulate                         # 完整正确性（含 32x16 和 224x224、bias、maxpool），CPU 模拟可能很慢
 ```
 
-> [!NOTE]
-> **This is just an algorithmic description, and the purpose of this assignment is for you to figure out to map this algorithmic description to an efficient implementation on this hardware!**
+- 完整正确性测试包含：小图 `32×16`（128/256 通道组合，无 bias、无 maxpool）、大图 `224×224`（无 bias / 有 bias）、以及 `--test_maxpool` 时的 224×224 + bias + maxpool。
+- 建议多试几个 `--seed`（默认 42）。
+- **性能测试**（`nki.benchmark`）只能在 Trainium2 硬件上跑：`python3 test_harness.py`（不带 `--simulate`）会先测正确性，再测 `float32/float16`、`pool_size=1/2` 的 p99 延迟并与阈值（见 `test_performance_conv2d_kernel` 里的表：例如 224×224 float32 需 < 4964 μs 拿到 95%，< 4596 μs 拿满）比较；`--profile <name>` 会生成 `.neff` 并用 `neuron-profile capture` 保存 trace。没有硬件的同学在报告里说明性能测试无法在本地运行。
+- 报告（10 分，完整回答需要硬件做 profiling）：描述你的实现和优化过程；用 `neuron-profile view -n <name>.neff -s <name>.ntff` 查看 trace，报告达到的 **MFU**（Model FLOPs Utilization，float16 和 float32 各一份；GUI 里在 Estimated MFU 的 Cumulative Utilization 线最右端读取）。没有硬件时可以写清算法与理论分析（FLOPs、数据搬运量、为何某策略更好），并注明无法实测 MFU。
 
-### Max Pool Layer Overview
-Max pooling layers are commonly used in CNNs between successive convolutional layers to reduce the size of the feature maps. Not only does this prevent excessively large feature maps which can pose a problem for computational resources, but it also reduces the amount of parameters in the CNN which effectively reduces model overfitting.
+## 报告与评分
 
-A max pooling layer operates similarly to a convolution layer in that it slides a filter spatially over an input feature map. However, instead of computing a weighted sum for each overlapping region, the max pooling layer selects the maximum value from each region and stores it in the output feature map. This operation is applied independently to each channel of the feature map, thus the number of channels remains unchanged. For instance, consider a 4x4 input image with three RGB channels passing through a max pooling layer with a 2x2 filter. The resulting output is a 2x2 image with three RGB channels, showing that the spatial dimensions are reduced by a factor of 2 while the number of channels remains the same.
+原版 100 分 + 加分：
 
-<p align="center">
-  <img src="/handout/maxpool.png" width=37% height=37%>
-</p>
+- 报告 30 分：Part 1 问题 20 分、Part 2 问题 10 分；
+- `matrix_transpose` 正确性 10 分（+1 分性能加分，硬件）；
+- `fused_conv2d_maxpool` 正确性 10 分（小图 2.5 + 大图 2.5 + bias 2.5 + maxpool 2.5）；
+- `fused_conv2d_maxpool` 性能 50 分（无 maxpool float16/float32 各 17.5，有 maxpool float16/float32 各 7.5；需硬件）；
+- 加分：小图性能最多 5 分（需硬件）。
 
-As shown above, a [max pool layer](https://pytorch.org/docs/stable/generated/torch.nn.functional.max_pool2d.html#torch.nn.functional.max_pool2d) typically has separate stride and filter size hyperparameters. Similar to the convolution layer, we have simplified the constraints for the max pooling layer you are required to implement. Instead of defining both parameters, your kernel will use a single parameter, `pool_size`, which corresponds to both the filter size and the stride. The `pool_size` can only be set to either 1 or 2. When `pool_size` is 2, the max pooling operation behaves as shown in the image above. When `pool_size` is 1, the max pooling layer functions as a no-op, producing an output identical to the input. While a `pool_size` of 1 might seem pointless, it actually offers added flexibility for your fused layer, as you will soon see. 
+在**本改编版**中，本机/legion 能拿到的是正确性相关的部分；性能分和基于剖面的问题需要 Trainium2 硬件。建议报告结构（`writeup.pdf` 或 `writeup.md`）：
 
-### Fusing Convolution and Max Pool
-You will implement an NKI kernel that combines the Convolution and Max Pool layers into a single, fused operation. Below, we will outline the detailed specifications and requirements for your fused layer.
+1. **环境与硬件**：贴 `./scripts/machine_info.sh` 输出；明确说明本次是在无 Trainium 硬件上用 `nki.simulate_kernel` 验证正确性，哪些测量无法在本地完成。
+2. **Part 0**：简述 Trainium2 的 NeuronCore、HBM/SBUF/PSUM 层次、软件管理内存、NKI 的 partition/free 维（用你自己的话）。
+3. **Part 1**：
+   - Step 1：`ROW_CHUNK=128` 的选择与正确性验证结果；为什么 128 更快（硬件上的数字如有则给出）；`ROW_CHUNK=256` 的报错原因。
+   - Step 2a：`FREE_DIM` 的选择、整除/容量推理、正确性验证；如能测，给出与 `FREE_DIM=2`、tiled 的对比。
+   - Step 2b：`neuron-profile` 观察（有硬件则给出 `dma_transfer_count`、`total_time` 和流水线解释；无硬件则解释概念并注明未实测）。
+   - Step 3：`matrix_transpose` 的实现说明（tile 循环、`nc_transpose`→PSUM→`tensor_copy`→SBUF→DMA 写回）；memory-bound/compute-bound 分析；模拟正确性结果；加分优化（如做）。
+4. **Part 2**：`fused_conv2d_maxpool` 的映射与分块设计（哪些维度分块、如何 shift 输入、权重/偏置放置、如何融合 maxpool、如何避免把中间卷积结果写回 HBM）；正确性测试结果（`--quick` 与完整 `--simulate` 覆盖了哪些 case）；性能优化与 MFU（如有硬件；否则写理论分析）。
+5. **测试命令与日志摘要**：列你跑过的命令和关键输出（`Correctness passed? True` 等）。
 
-<p align="center">
-  <img src="/handout/fused_kernel.png" width=95% height=95%>
-</p>
+交付物：
 
-The diagram above illustrates the calculations your fused kernel would perform on a 6x6 input with a single input channel. The fused kernel performs a standard convolution with one filter and stride of 1. The fused kernel then performs a max pool on the convolution result using a 2x2 pooling filter.
+- `part1/kernels.py`、`part2/conv2d.py`；
+- 报告 `writeup.pdf`（或 `writeup.md`）；原版要求 PDF，有条件可导出 PDF；
+- 用原版脚本打包代码：
 
-Your fused kernel takes in the following parameters:
-  - `X` - A batch of input images. `X` has shape `(Batch Size, Input Channels, Input Height, Input Width)`. You are guaranteed that `Input Channels` will be a multiple of 128.
-  - `W` - The convolution filter weights. `W` has shape `(Output Channels, Input Channels, Filter Height, Filter Width)`. You are guaranteed that `Filter Height == Filter Width`. You are also guaranteed that `Output Channels` is a multiple of 128. Moreover, you can assume that the size of the weights would always be such that it can completely fit inside SBUF.
-  - `bias` - The convolution filter biases. `bias` has shape `(Output Channels)`
-  - `pool_size` - The size of the max pooling filter and pooling stride. You are guaranteed that the size of the input, the size of the filter, and the `pool_size` would be such that everything is nicely divisible. More concretely, `(Input Height - Filter Height + 1) % Pool Size == 0`.  Notice that if the value of `pool_size` is `1`, then the fused kernel operates as a normal convolution kernel. This gives us the flexibility to choose whether we want max pooling or not.
+  ```bash
+  sh create_submission.sh    # 生成 asst4.tar.gz，包含 part1/kernels.py 和 part2/conv2d.py
+  ```
 
-Feel free to use the [course slides](https://gfxcourses.stanford.edu/cs149/fall25/lecture/dnninference/slide_57) on a convolution layer implementation as a starting point. If you are referencing the course slides, `INPUT_DEPTH` is synonymous with `Input Channels` and `LAYER_NUM_FILTERS` is synonymous with `Output Channels` in our naming scheme. Note that the input parameters to your fused kernel have different shapes than depicted in the convolution course slides. You are free to reshape the inputs into whatever shapes you desire by using the [NumPy reshape method](https://numpy.org/doc/stable/reference/generated/numpy.reshape.html) just as was done in `vector_add_stream kernel` from Part 1. We have also given you the NumPy implementations of a convolution layer and a maxpool layer in `part2/conv2d_numpy.py`. The NumPy implementations should give you a general outline of the programming logic for each layer. It might be a good exercise to think about how you would be able to fuse the NumPy implementations into a single layer, which is what you will do in your kernel. Feel free to look over the [NKI tutorials](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/tutorials.html) to learn more about additional optimizations or other API functions. You can also view the [NKI API Reference Manual](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/api/index.html) to see all of the API functions that are available and their usage. You may find some of them useful. *Hint:* [nisa.tensor_reduce(nl.max, ...)](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/api/generated/nki.isa.tensor_reduce.html) should be helpful for max pooling. [nisa.tensor_tensor](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/api/generated/nki.isa.tensor_tensor.html) should be helpful for adding bias.
+  注意 `create_submission.sh` 是原版脚本，只打包这两个 `.py`；报告单独交。
 
-### What You Need To Do
-For this part of the assignment, focus exclusively on the file `part2/conv2d.py`. We've provided basic starter code; your task is to complete the implementation of the (fused) Conv2D kernel within the function `fused_conv2d_maxpool`.
-#### General Tips
-* **Prioritize correctness.** We recommend starting with the simplest case: small image, no bias, no maxpool. Once your kernel works for small images, extend its functionality to handle images that are too large to fit entirely in the SBUF buffer. Following that, incorporate bias addition, and then fuse the max pool operation into your kernel. Once you have a fully correct solution, start optimizing for performance/EC.
-  * The test harness will run your kernel on test cases ordered from easy to hard. Furthermore, you can optionally run the test harness with the maxpool test cases omitted, should you choose to work on the fused max pool with the conv2d kernel after you have a performant implementation.
-* **Understand your algorithm thoroughly.** Before considering any tiling strategy, make sure you have a solid understanding of the matrix operations (multiplication, shift, addition) required by the algorithm described above. Then, draw out the matrices and their dimensions, and think about how to map them onto the hardware, especially with regard to memory hierarchies.
-  * You may also need to preprocess the input arrays (e.g., reshape or transpose them) for more efficient access. Hint: If you're wondering why a transpose might be needed, consider what is unique about NKI's matrix multiplication interface — the first input matrix is transposed.
-* **Keep track of tile dimensions.** Since you won't be able to compute the entire output at once, you'll have to think about which output dimension to break into tiles. Recall the constraints on SBUF tiles -- the partition dimension must be at most 128, and must be the first dimension of the tensor. Once you've decided on your output shape, what shape does that imply for your inputs? In other words, what subset of X and W do you need to compute a single output tile?
-* **Order the loops while keeping data locality in mind.**  The `for` loops you will need come from multiple sources: the filter height and width defined by the algorithm, tiled matrix multiplication, and batching. 
-  * After identifying these loops, a recommended goal is to order them so that intermediate results remain in `PSUM` until the computation for each tile is fully completed. This ensures that each part of the result array in `SBUF` is written only once, improving output data locality — though other approaches may achieve comparable performance.
-  * Once this is in place, order the remaining loops to optimize input data locality. If you're unsure, experiment with different data access patterns to find what works best, and think about why!
-* **Use the profiler to guide performance tuning.** Once you have a working kernel, you'll most likely need to further tune the performance to get full/extra credit. The profiler is your friend here: look for large gaps/phases where the Tensor Engine is idle and utilization is low, and try to restructure your code to minimize time spent in these sections.
-  * It might also be helpful to think back to Part 1, where we optimized a simple vector addition kernel (and a transpose kernel, if you attempted the extra credit).
+## 常见错误
 
-#### Testing
-Use the test harness script provided to validate your implementation. To run the tests, navigate to the `part2/` directory and execute:
-```
-python3 test_harness.py
-```
+| 现象 | 原因与解决 |
+|---|---|
+| `ModuleNotFoundError: No module named 'neuronxcc.nki'` | 装了新版 `neuronx-cc`（2.22+ 把 NKI 拆成了单独的 `nki` 包）。需要 `neuronx-cc==2.21.33363.0` + Python 3.11；运行 `./scripts/install_env.sh` 重建环境。 |
+| `ERROR: ResolutionImpossible ... networkx` | pip 只从 Neuron 仓库找依赖找不到 `networkx`。脚本已加 `--extra-index-url https://pypi.org/simple`；手动安装时也要加上。 |
+| `AttributeError: module 'nki' has no attribute 'simulate_kernel'` / `no attribute 'baremetal'` | 同上：环境里是新的独立 `nki` 包而不是 2.21 的 `neuronxcc.nki`。 |
+| `ModuleNotFoundError: No module named 'torch'`（在 `part2/test_harness.py`） | 环境里没装参考实现需要的 torch；`./scripts/install_env.sh` 会装 `torch==2.0.1+cpu`。 |
+| `UserWarning: Unable to read MLA target. Assuming cross compile to trn1.` | 无硬件时 NKI 编译器的正常警告，模拟器会按 trn1 目标编译，可忽略。 |
+| `RuntimeError: Please fill your implementation ...` | 起始代码故意抛出的；实现 `fused_conv2d_maxpool` 后消失。 |
+| `nki.baremetal` / `nki.benchmark` / `neuron-profile` 报错或找不到 | 这些需要真实 Trainium2 硬件和 AWS Neuron 环境；在本地/legion 请加 `--simulate`（`run_benchmark.py` / `test_harness.py`）。 |
+| 模拟器跑 224×224 特别慢 / 内存占用高 | CPU 模拟按 NKI 语义逐块执行，大图计算量很大；先用 `--quick` 调通小配置，完整测试放 legion 或硬件上跑。 |
+| `AssertionError: Correctness passed? False` | 检查：输出坐标是否写反（转置）、dtype/累加精度、是否漏了 bias、卷积输出与 maxpool 的尺寸/坐标、`nc_matmul` 的 `lhsT` 转置约定（第一个参数应是转置形式 `(K, M)`）。 |
+| `matrix_transpose` 报 partition 维 >128 | tile 必须是 128×128 或更小；`ROW_CHUNK`/tile 超过 128 会超硬件限制。 |
+| `could not broadcast` / 形状不匹配 | NKI 的 tensor 形状必须满足 partition 维一致（第一个维度）；注意 `tensor_scalar`/`tensor_tensor` 要求操作数形状兼容（broadcast 仅沿 free 维）。 |
+| pip 下载太慢或失败 | 本机先 `export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897`；legion 直连。wheel 约 686 MB。 |
 
-To check the correctness and performance of your implementation of Conv2D kernel with a fused maxpool, invoke the test harness with the `--test_maxpool` flag. 
+## 与原版（Stanford CS149 / AWS Trainium2）的差异
 
-The test harness will run correctness tests first, and run performance checks next. A full-credit solution must achieve performance within 120% of the reference kernel while maintaining correctness. It will invoke your kernel with input tensors having data types float32 and float16, with the performance requirements for float16 being more strict. Make sure you write your kernels keeping this in mind!
+1. **运行方式**：原版在 AWS `trn2.3xlarge` Trainium2 实例上运行；本改编版面向**没有 Trainium 硬件**的本机和 `ssh legion`，新增了 CPU 功能模拟路径：
+   - `part1/run_benchmark.py` 新增 `--simulate`：用 `nki.simulate_kernel` 跑正确性，跳过需要硬件的 `nki.benchmark` 和 profiling；
+   - `part2/test_harness.py` 原有的 `--simulate` 模式下，正确性通过后跳过性能/EC 测试并给出说明；新增 `--quick` 做一个极小的快速正确性用例。
+2. **环境**：新增 `scripts/install_env.sh`（mamba 环境 `trainium`：Python 3.11 + `neuronx-cc==2.21.33363.0` + `numpy<2` + `torch==2.0.1+cpu`）、`scripts/env.sh`、`scripts/find_env.sh`、`scripts/machine_info.sh`、`scripts/check_legion.sh`。固定 2.21 的原因是它自带本作业使用的 `neuronxcc.nki` API（新版的 `nki` 包 API 不兼容）。
+3. **文档**：原英文 README 保留为 `README.en.md`；本文件是中文新手向改编说明。原 AWS 相关的 `cloud_readme.md`、`capacity-block.md` 顶部加了说明并保留为存档；`install.sh`、`reset_influx.sh` 未改动（仅适用于 AWS Neuron 实例）。
+4. **作业内容**：`part1/kernels.py`、`part2/conv2d.py`、`part2/conv2d_numpy.py`、`create_submission.sh` 的起始代码和作业要求保持原样（TODO 位置不变）；分值和测试配置保持原版。没有 Trainium2 时无法完成硬件耗时/剖面/MFU 相关的测量题，报告里应如实说明。
+5. **提交**：不通过 Gradescope；代码用 `sh create_submission.sh` 打包，报告单独放 `writeup.pdf`/`writeup.md`。
 
-Note that your kernel will be tested for performance *without* `--profile` (which slightly changes execution time) in order to be consistent with how performance thresholds are set.
+## 资料
 
-#### Writeup and Profiling
-Students are required to submit a write up briefly describing their implementations. Also describe how you went about optimizing your implementation. Make sure to profile your implementation, and report the achieved MFU (Model FLOPs Utilization), with both `float16` and `float32` data types. You can do so by running the test harness with the `--profile <profile_name>` flag to capture a trace, and then running
-```
-neuron-profile view -n [profile_name].neff -s [profile_name].ntff
-```
+- 原仓库与讲义：<https://github.com/stanford-cs149/asst4-trainium2>（本仓库 `README.en.md`）
+- AWS Neuron / NKI 文档：
+  - NKI 编程模型：<https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/programming_model.html>
+  - NKI API 参考：<https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/api/index.html>
+  - NKI 教程（含矩阵乘）：<https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/tutorials.html>
+  - `neuron-profile` 用户指南：<https://awsdocs-neuron.readthedocs-hosted.com/en/latest/tools/neuron-sys-tools/neuron-profile-user-guide.html>
+  - NKI 性能指南：<https://awsdocs-neuron.readthedocs-hosted.com/en/latest/general/nki/nki_perf_guide.html>
+- 课程图片都在 `handout/` 目录下（架构、内存层次、卷积/maxpool 示意、profiler 截图等）。
+- 本机/legion 上可用 `python3 -c "import neuronxcc.nki.isa as nisa; help(nisa.nc_transpose)"` 直接查看 NKI 2.21 的 API 文档字符串。
 
-> [!TIP]
-> When you open the profiler, you might see some warnings about missing benchmarking parameters. The only parameter you need to submit here is the MFU value, which is still available by mousing over the "Cumulative Utilization" line in the Estimated MFU section of the GUI, as seen below. (Make sure to take the MFU at the very end.)
+## 致谢
 
-<p align="center">
-  <img src="handout/mfu.png" alt="Profiler warning" width="90%">
-</p>
-
-### Tips on Using NKI
-* Prefer to use nki.isa APIs in the following scenarios:
-    * For all compute operations
-      * nisa.nc_matmul instead of nl.matmul
-      * nisa.tensor_scalar(op=nl.add, <>) instead of nl.add
-    * Prefer to use nisa.dma_copy() instead of nl.load()/nl.store().
-    * When invoking nisa compute operations, make sure to only pass op=nl.* codes as the arguments to these. For example, don’t pass op=math.sin.
-* Avoid using nested functions. Define all functions at module level. 
-* To debug your implementations, you can run the test harness with the `--simulate` flag. This wraps your implementation with a call to `nki.simulate_kernel()`: you can read more about it [here](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/api/generated/nki.simulate_kernel.html#nki.simulate_kernel). When running in simulation mode, you can insert `nl.device_print(str, tensor)` in your kernel to print intermediate values of the device tensors. However, there __could be__ some divergence between CPU simulate and on-device execution. If you are unsure about the result, it's recommended to debug by returning intermediate tensors.
-* Be careful when mutating tensor assignments. Some nisa APIs take the dst tensor as arguments, such as nisa.dma_copy(src=<>, dst=<>). Other APIs produce dst tensor through the function itself, and likely need to be used to modify an existing tensor. In future NKI releases all ISA APIs will take dst as an argument. For example:
-  * x_sbuf = nl.zeros(shape=hbm_tensor.shape, buffer=nl.sbuf)  (create the array)
-  * nisa.dma_copy(src=hbm_tensor, dst=x_sbuf) (copy into the array)
-  * Specifically, if you choose to use `nl.load(...)`, `x = nl.load(...)` (which creates a new array) is different from `x[...] = nl.load(...)` (which modifieds an existing array).
-* Avoid using block dimension, it's a pure software construct and does not impact hardware. (Don't worry about it if you don't know what it is.) Either put it in free dimensions or use lists of tensors. See public [documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/v2.26.0/general/nki/nki_block_dimension_migration_guide.html#nki-block-dimension-migration-guide).
-* For tensor indexing, prefer to do it with integer slicing. When more advanced indexing is required, use [`nl.mgrid`](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/api/generated/nki.language.mgrid.html). Do not use nested slicing/mgrid. (e.g. t[0:128, 128:256][0:64, 0:64]). Do not use nl.arrange().
-
-
-## Extra Credit
-Run `neuron-profile` again on smaller images. Is there a difference in MFU between smaller and larger images? If so, how would you optimize your fused convolution layer for smaller images? (It might help to know that `nisa.nc_matmul` can accept a >2D tensor as the `moving` argument, as long as the hardware constraints of PSUM are respected.)
-
-Up to five points of extra credit will be awarded for solutions that meet the performance goal for smaller images (a stricter target). Your write-up must clearly explain your approach and the steps you took to optimize your solution.
-
-## Grading Guidelines
-
-For the correctness test, we use two types of images. The first type is a small image with dimensions of 32×16. The second type is a large image with dimensions of 224×224, which exceeds the capacity of the SBUF and cannot fit within it all at once. Your code must pass all correctness tests in order to earn performance points.
-
-For the performance test, we evaluate your kernel's performance against the reference kernel under different configurations: with and without maxpool, using float16 and float32 precision.
-
-As an intermediate goal, we include relaxed latencies from an unoptimized version of the reference kernel. You will be granted 95% of the performance points if your p99 latency is within 120% of the relaxed latency. You will be granted full performance points if it is within 120% of the optimized reference latency.
-
-There is only one performance threshold set for the EC part, which is 120% of the reference latency.
-
-**Write Up: 30 Points**
-  - Part 1 Questions: 20 Points
-  - Part 2 Questions: 10 Points
-
-**Correctness of Matrix Transpose Kernel: 10 points (+1 Point Performance EC)**
-
-**Correctness of Fused Convolution - MaxPool Kernel: 10 Points**
-  - With Small Images: 2.5 points
-  - With Large Images: 2.5 points
-  - With Bias Addition: 2.5 points
-  - With Max Pool: 2.5 points
-
-**Performance of Fused Convolution - MaxPool Kernel: 50 Points (+5 Points EC)**
-  - Without Max Pool (float16): 17.5 points
-  - Without Max Pool (float32): 17.5 points
-  - With Max Pool (float16): 7.5 points
-  - With Max Pool (float32): 7.5 points
-  - Without Max Pool on Smaller Images (float16): 1.25 points EC
-  - Without Max Pool on Smaller Images (float32): 1.25 points EC
-  - With Max Pool on Smaller Images (float16): 1.25 points EC
-  - With Max Pool on Smaller Images (float32): 1.25 points EC
-
-## Hand-in Instructions
-
-Please submit your work using Gradescope. If you are working with a partner please remember to tag your partner on Gradescope.
-
-1. **Please submit your writeup as the file `writeup.pdf`.**
-2. **Please run `sh create_submission.sh` to generate a `asst4.tar.gz` to submit to gradescope.** If the script errors saying 'Permission denied', you should run `chmod +x create\_submission.sh` and then try rerunning the script. Please also double check that the generated `tar.gz` includes:
-  * the file `kernels.py` containing your transpose kernel from part 1.
-  * the file `conv2d.py` containing your fused Conv2D kernel from part 2.
+本作业基于 Stanford CS149 的 Assignment 4（Programming a Machine Learning Accelerator，AWS Trainium2 / NKI），感谢课程组提供的框架、讲义图片和测试脚本。本地/legion 的 CPU 模拟适配、mamba 环境脚本和中文引导由本仓库维护者补充。

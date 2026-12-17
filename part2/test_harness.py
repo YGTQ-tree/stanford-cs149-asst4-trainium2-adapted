@@ -43,6 +43,7 @@ def test_correctness_conv2d_kernel(
     use_larger_images=False,
     use_bias=False,
     use_maxpool=False,
+    quick=False,
 ):
     if not simulate:
         kernel = baremetal(kernel)
@@ -59,6 +60,15 @@ def test_correctness_conv2d_kernel(
         input_channels_list = [256]
         output_channels_list = [256]
         image_dims_list = [(224, 224)]
+
+    # --quick: a single tiny configuration for fast iteration under the CPU
+    # simulator (no Trainium hardware). It is not a replacement for the full
+    # test set.
+    if quick:
+        input_channels_list = [128]
+        output_channels_list = [128]
+        batch_size_list = [1]
+        image_dims_list = [(32, 16)]
 
     for input_channels in input_channels_list:
         for output_channels in output_channels_list:
@@ -185,6 +195,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--seed", type=int, default=42, help="Seed for random number generation"
     )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Run only one tiny correctness case (32x16 image, batch 1, 128->128 channels). "
+             "Useful with --simulate on CPU; not a replacement for the full test set.",
+    )
 
     args = parser.parse_args()
 
@@ -222,14 +238,26 @@ if __name__ == "__main__":
             "use_maxpool": True,
         })
     
+    if args.quick:
+        # One tiny case: same options as the first correctness test, without
+        # large images, so --simulate on CPU finishes quickly.
+        correctness_tests = [correctness_tests[0]]
+        if args.test_maxpool:
+            correctness_tests.append({
+                "use_larger_images": False,
+                "use_bias": True,
+                "use_maxpool": True,
+            })
+
     for test_case in correctness_tests:
         print("\nRunning correctness test for conv2d kernel with "
               f"{'larger' if test_case['use_larger_images'] else 'smaller'} image"
               f"{' + bias' if test_case['use_bias'] else ''}"
               f"{' + maxpool' if test_case['use_maxpool'] else ''}"
-              f"{' [simulated]' if args.simulate else ''}...", end=" ", flush=True)
+              f"{' [simulated]' if args.simulate else ''}"
+              f"{' [quick]' if args.quick else ''}...", end=" ", flush=True)
             
-        test_result = test_correctness_conv2d_kernel(conv2d, simulate=args.simulate, **test_case)
+        test_result = test_correctness_conv2d_kernel(conv2d, simulate=args.simulate, quick=args.quick, **test_case)
         if test_result:
             correctness_score += 2.5
             print("Passed 😎")
@@ -239,7 +267,12 @@ if __name__ == "__main__":
     if correctness_score < 2.5 * len(correctness_tests):
         print("Correctness failed, skipping performance tests.")
         exit()
-    
+
+    if args.simulate:
+        print("\n[simulate] Skipping performance and extra-credit tests: they need "
+              "Trainium2 hardware (nki.benchmark). Correctness passed for all simulated cases.")
+        exit()
+
     # --------- PERFORMANCE TESTS ---------
     performance_tests = [
         {
